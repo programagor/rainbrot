@@ -13,6 +13,8 @@ cargo run --release -- render projects/first-still.toml -o out
 cargo test --release
 ```
 
+`cargo run --release -p rainbrot-explorer -- projects/bokeh.toml` opens the explorer.
+
 `render` writes a raw canvas (`.rain`, 64-bit photon counts) and a PNG for each view.
 The `.rain` format differs from the 2D version's.
 
@@ -51,8 +53,8 @@ The `.rain` format differs from the 2D version's.
 Working so far: c beams, 32 and 64-bit floating-point kernels, 128, 256 and 512-bit
 fixed-point kernels, all camera projections, both bokeh stages, photon gains, the
 emulsion ramp, mergeable canvases, and a GPU version of everything except the
-fixed-point kernels. Keyframes work too.
-Not there yet: the explorer and the coordinator.
+fixed-point kernels. Keyframes and
+the explorer work too. Not there yet: the coordinator.
 
 On the GPU version, the CPU's threads draw c and decide most orbits, while the GPU
 makes the photons and helps with long orbits. It gains most when each point makes
@@ -65,6 +67,20 @@ cargo run --release -- bench projects/bokeh.toml --count 10000000
 cargo run --release -- bench projects/bokeh-dense.toml --count 200000
 RAINBROT_REQUIRE_GPU=1 cargo test --release -p rainbrot-gpu
 ```
+
+## Explorer
+
+Drag to swing the 3D camera around the focus, and hold Shift to do the same in 4D.
+The Flying section in the window lists every control. The picture restarts from the
+orbits it already knows when a camera, lens or colour changes, and searches again
+only when a beam or the fractal changes.
+
+- The preview is smaller and has a lower iteration cap than the project. Both are
+  settings of the explorer and are not saved. Brightness is not saved either: pass it
+  to `render` as `--exposure`.
+- Save writes a project for `render`. Comments and keyframes are not kept, so it asks
+  before it replaces a file.
+- "What is shown" has the debug scenes: c points, one orbit, a tesseract and lights.
 
 ## Animation
 

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/gpu", "crates/render"]
+members = ["crates/core", "crates/explorer", "crates/gpu", "crates/render"]
+# So that a plain `cargo run` still starts the renderer
+default-members = ["crates/core", "crates/gpu", "crates/render"]
 
 [workspace.package]
 version = "0.1.0"
