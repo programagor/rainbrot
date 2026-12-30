@@ -20,6 +20,8 @@ The `.rain` format differs from the 2D version's.
 | --- | --- |
 | `render project.toml` | Renders every beam to its full sample count |
 | `render project.toml --beam 0 --start 1000000 --count 500000` | Renders one batch |
+| `render project.toml --gpu` | Renders on the GPU, through Vulkan |
+| `bench project.toml` | Times the GPU against the CPU and compares the results |
 | `merge a.rain b.rain -o sum.rain` | Adds batches, and refuses any sample counted twice |
 | `develop sum.rain -o sum.png --exposure 2` | Makes a PNG with another brightness |
 | `compare a.rain b.rain c.rain` | Measures how far each canvas is from the first |
@@ -41,10 +43,23 @@ The `.rain` format differs from the 2D version's.
 - Projections: `orthographic`, `perspective`, `equidistant`, `stereographic`,
   `mirror-ball` and `equal-volume` (also written `equal-area`).
 
+- The GPU version follows the same orbits and makes the same photons as the CPU.
+  A few photons in 100,000 can land one pixel away, because cameras and bokeh use
+  32-bit floats there. Do not mix CPU and GPU batches if you need identical cells.
+
 Working so far: c beams, 32 and 64-bit floating-point kernels, 128, 256 and 512-bit
 fixed-point kernels, all camera projections, both bokeh stages, photon gains, the
-emulsion ramp and mergeable canvases. Not there yet: the GPU, the explorer and the
-coordinator.
+emulsion ramp, mergeable canvases, and a GPU version of everything except the
+fixed-point kernels. Not there yet: the explorer and the coordinator.
+
+The GPU version has only run on a software Vulkan device (Mesa llvmpipe) so far.
+To try it on real hardware, one run is heavy on orbits and the other on photons:
+
+```
+cargo run --release -- bench projects/width-f64-long.toml --count 2000000
+cargo run --release -- bench projects/bokeh.toml --count 10000000
+RAINBROT_REQUIRE_GPU=1 cargo test --release -p rainbrot-gpu
+```
 
 ## The 2D version
 

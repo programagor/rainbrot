@@ -66,6 +66,11 @@ pub fn key_from_seed(purpose: &str, seed: &str) -> [u32; 8] {
     std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
 }
 
+/// The key every photon of a project comes from.
+pub fn photon_key(seed: &str) -> [u32; 8] {
+    key_from_seed("rainbrot 2026 photons", seed)
+}
+
 /// Uniform in the open interval (0, 1), from the top 52 bits.
 #[inline]
 pub fn open01(bits: u64) -> f64 {
@@ -83,7 +88,7 @@ pub fn random_round(x: f64, bits: u32) -> u64 {
 /// Random numbers for the photons of one orbit.
 #[derive(Clone, Copy)]
 pub struct PhotonRng {
-    key: [u32; 2],
+    pub key: [u32; 2],
 }
 
 /// What a photon draw is for. Part of the counter, so draws never collide.

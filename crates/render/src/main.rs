@@ -5,6 +5,7 @@ use rainbrot_core::canvas::{Exposure, Range};
 use rainbrot_core::kernel;
 use rainbrot_core::project::Project;
 use rainbrot_core::render::{Renderer, Stats};
+use rainbrot_gpu::GpuRenderer;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,20 @@ enum Command {
         #[arg(long, requires = "beam")]
         count: Option<u64>,
         #[command(flatten)]
+        gpu: GpuChoice,
+        /// Render on the GPU instead of the CPU
+        #[arg(long = "gpu")]
+        gpu_on: bool,
+        #[command(flatten)]
         look: Look,
+    },
+    /// Time the CPU against the GPU on the first beam, and compare the results
+    Bench {
+        project: PathBuf,
+        #[arg(long, default_value_t = 1_000_000)]
+        count: u64,
+        #[command(flatten)]
+        gpu: GpuChoice,
     },
     /// Add raw canvases of the same view together
     Merge {
@@ -136,6 +150,26 @@ fn scene_points(kind: SceneKind, size: f64) -> Vec<[f64; 4]> {
 }
 
 #[derive(clap::Args)]
+struct GpuChoice {
+    /// Use the first GPU with this in its name. The default prefers a real GPU
+    #[arg(long)]
+    gpu_name: Option<String>,
+    /// Orbits the GPU follows at once
+    #[arg(long, default_value_t = 65536)]
+    gpu_slots: u32,
+}
+
+impl GpuChoice {
+    fn open(&self, project: Project) -> Result<GpuRenderer> {
+        let g = GpuRenderer::new(project, self.gpu_name.as_deref(), self.gpu_slots)
+            .map_err(|e| anyhow!(e))?;
+        let note = if g.is_software { " (software, not a real GPU)" } else { "" };
+        eprintln!("using {}{note}", g.name);
+        Ok(g)
+    }
+}
+
+#[derive(clap::Args)]
 struct Look {
     /// Brightness multiplier
     #[arg(long, default_value_t = 1.0)]
@@ -197,6 +231,7 @@ fn render(
     beam: Option<u32>,
     start: u64,
     count: Option<u64>,
+    gpu: Option<&GpuChoice>,
     look: &Look,
 ) -> Result<()> {
     let project = read_project(path)?;
@@ -217,27 +252,41 @@ fn render(
     }
     std::fs::create_dir_all(output)?;
     let views = project.views.clone();
+    let mut on_gpu = gpu.map(|g| g.open(project.clone())).transpose()?;
     let mut renderer = Renderer::new(project).map_err(|e| anyhow!(e))?;
     let begun = Instant::now();
     let mut spoke = begun;
     let mut stats = Stats::default();
     let step = (total / 200).clamp(1 << 14, 1 << 24);
+    let mut report = |samples: u64| {
+        if spoke.elapsed() > Duration::from_secs(5) {
+            spoke = Instant::now();
+            let share = samples as f64 / total as f64;
+            let left = begun.elapsed().as_secs_f64() * (1.0 / share - 1.0);
+            eprintln!("{:5.1}% done, about {left:.0} s left", share * 100.0);
+        }
+    };
     for r in ranges {
+        if let Some(g) = &mut on_gpu {
+            let before = stats.samples;
+            let part = g.expose(r, |n| report(before + n)).map_err(|e| anyhow!(e))?;
+            stats = stats.add(&part);
+            continue;
+        }
         let mut done = 0;
         while done < r.count {
             let n = step.min(r.count - done);
             let part = Range { beam: r.beam, start: r.start + done, count: n };
             stats = stats.add(&renderer.expose(part).map_err(|e| anyhow!(e))?);
             done += n;
-            if spoke.elapsed() > Duration::from_secs(5) {
-                spoke = Instant::now();
-                let share = stats.samples as f64 / total as f64;
-                let left = begun.elapsed().as_secs_f64() * (1.0 / share - 1.0);
-                eprintln!("{:5.1}% done, about {left:.0} s left", share * 100.0);
-            }
+            report(stats.samples);
         }
     }
-    for (view, e) in views.iter().zip(renderer.exposures()) {
+    let exposures = match &on_gpu {
+        Some(g) => g.exposures().map_err(|e| anyhow!(e))?,
+        None => renderer.exposures(),
+    };
+    for (view, e) in views.iter().zip(exposures) {
         write_canvas(&output.join(format!("{}.rain", view.name)), &e)?;
         write_png(&output.join(format!("{}.png", view.name)), &e, look)?;
     }
@@ -291,11 +340,36 @@ fn compare(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+fn bench(path: &Path, count: u64, gpu: &GpuChoice) -> Result<()> {
+    let project = read_project(path)?;
+    let range = Range { beam: 0, start: 0, count };
+    let mut g = gpu.open(project.clone())?;
+    let begun = Instant::now();
+    let on_gpu = g.expose(range, |_| ()).map_err(|e| anyhow!(e))?;
+    let gpu_time = begun.elapsed().as_secs_f64();
+    let mut c = Renderer::new(project).map_err(|e| anyhow!(e))?;
+    let begun = Instant::now();
+    let on_cpu = c.expose(range).map_err(|e| anyhow!(e))?;
+    let cpu_time = begun.elapsed().as_secs_f64();
+    println!("GPU {gpu_time:.2} s, CPU {cpu_time:.2} s, ratio {:.2}", cpu_time / gpu_time);
+    let same = Stats { landed: 0, ..on_gpu.clone() } == Stats { landed: 0, ..on_cpu.clone() };
+    println!("escape times {}", if same { "match exactly" } else { "DIFFER" });
+    println!("photons landed: GPU {}, CPU {}", on_gpu.landed, on_cpu.landed);
+    for (a, b) in g.exposures().map_err(|e| anyhow!(e))?.iter().zip(c.exposures()) {
+        let off: u64 = a.counts.iter().zip(&b.counts).map(|(x, y)| x.abs_diff(*y)).sum();
+        let all = b.counts.iter().sum::<u64>().max(1);
+        let share = off as f64 / 2.0 / all as f64 * 100.0;
+        println!("view {}: {share:.4}% of photons in another cell", a.header.view);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Render { project, output, beam, start, count, look } => {
-            render(&project, &output, beam, start, count, &look)
+        Command::Render { project, output, beam, start, count, gpu, gpu_on, look } => {
+            render(&project, &output, beam, start, count, gpu_on.then_some(&gpu), &look)
         }
+        Command::Bench { project, count, gpu } => bench(&project, count, &gpu),
         Command::Merge { inputs, output } => {
             let mut sum = read_canvas(&inputs[0])?;
             for path in &inputs[1..] {

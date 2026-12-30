@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rainbrot-core = { path = "../core" }
+rainbrot-gpu = { path = "../gpu" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 png = "0.17"

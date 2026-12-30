@@ -16,12 +16,12 @@ use std::sync::OnceLock;
 /// Blur in ripple units is tabulated in these steps up to `U_MAX`. Beyond it,
 /// the last pattern is stretched, as its rings are already finer than 2% of the
 /// blur radius.
-const U_STEP: f64 = 0.5;
-const U_MAX: f64 = 128.0;
-const V_STEP: f64 = 0.1;
+pub const U_STEP: f64 = 0.5;
+pub const U_MAX: f64 = 128.0;
+pub const V_STEP: f64 = 0.1;
 /// How far each pattern reaches past its geometric edge. The light beyond this,
 /// about 0.3% of an Airy pattern, is spread over the rest.
-const V_TAIL: f64 = 200.0;
+pub const V_TAIL: f64 = 200.0;
 
 /// Share of the light within each distance, for every tabulated blur.
 pub struct Pattern {
@@ -159,6 +159,11 @@ impl Pattern {
         let (a, b) = (inside[n - 1], inside[n]);
         let part = if b > a { ((q - a) / (b - a)).clamp(0.0, 1.0) } else { 0.5 };
         ((n - 1) as f64 + part) * V_STEP
+    }
+
+    /// The whole table: for each blur, the share within each distance.
+    pub fn rows(&self) -> &[Vec<f64>] {
+        &self.inside
     }
 
     /// Share of the light within `v` ripple units, for a tabulated blur of `u`.

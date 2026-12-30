@@ -8,7 +8,7 @@ use crate::fixed::Fixed;
 use crate::kernel::{classify, replay, Fate, Quat, Real, CHECKPOINT_EVERY};
 use crate::lens::{scatter2, scatter3, Pattern};
 use crate::project::{Precision, Project};
-use crate::rng::{key_from_seed, random_round, Draw, PhotonRng};
+use crate::rng::{photon_key, random_round, Draw, PhotonRng};
 use rayon::prelude::*;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl Renderer {
         Ok(Self {
             beams: project.beams.iter().map(|b| Beam::new(&b.seed, b.shape.clone())).collect(),
             emulsion: Emulsion::new(&project.emulsion)?,
-            photon_key: key_from_seed("rainbrot 2026 photons", &project.photons.seed),
+            photon_key: photon_key(&project.photons.seed),
             films,
             ranges: vec![],
             project,
