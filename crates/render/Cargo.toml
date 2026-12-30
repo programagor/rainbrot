@@ -1,0 +1,11 @@
+[package]
+name = "rainbrot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rainbrot-core = { path = "../core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+png = "0.17"

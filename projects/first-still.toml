@@ -1,0 +1,48 @@
+# The whole object, seen along the j and k axes: real part left to right.
+[fractal]
+max_iterations = 100000
+bailout = 4.0
+precision = "f64"
+
+[[beam]]
+seed = "first light"
+samples = 20000000
+shape = "uniform"
+min = [-2.5, -2.0, -2.0, -2.0]
+max = [ 1.5,  2.0,  2.0,  2.0]
+
+[photons]
+seed = "first photons"
+secondary_gain = 1.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 10
+rgb = [0.0, 0.0, 0.0]
+
+[[emulsion]]
+escape_time = 100
+rgb = [0.1, 0.4, 2.0]
+
+[[emulsion]]
+escape_time = 2000
+rgb = [0.3, 1.0, 0.4]
+
+[[emulsion]]
+escape_time = 50000
+rgb = [0.6, 0.1, 0.02]
+
+[[view]]
+name = "front"
+width = 800
+height = 800
+span = 4.0
+camera4 = { position = [-0.5] }
+
+[[view]]
+name = "turned"
+width = 800
+height = 800
+span = 4.0
+camera4 = { position = [-0.5], turns = [{ plane = "rk", degrees = 35 }, { plane = "ij", degrees = 25 }] }
+camera3 = { turns = [{ plane = "xz", degrees = 30 }, { plane = "yz", degrees = 20 }] }

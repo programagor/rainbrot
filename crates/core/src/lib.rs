@@ -1,0 +1,11 @@
+//! The rainbrot pipeline, one module per stage:
+//! beam -> kernel -> camera (4D) -> photons -> camera (3D) -> photons -> emulsion -> canvas.
+
+pub mod beam;
+pub mod camera;
+pub mod canvas;
+pub mod emulsion;
+pub mod kernel;
+pub mod project;
+pub mod render;
+pub mod rng;

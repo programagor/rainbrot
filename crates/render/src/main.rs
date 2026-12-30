@@ -1,0 +1,247 @@
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use rainbrot_core::beam::Beam;
+use rainbrot_core::canvas::{Exposure, Range};
+use rainbrot_core::kernel;
+use rainbrot_core::project::Project;
+use rainbrot_core::render::{Renderer, Stats};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Headless renderer for quaternion burning ship nebulabrots.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Render a project, or one batch of it, to a raw canvas and a PNG per view
+    Render {
+        project: PathBuf,
+        /// Folder for the results
+        #[arg(short, long, default_value = "out")]
+        output: PathBuf,
+        /// Render only this beam (counted from 0). Needed for --start and --count
+        #[arg(long)]
+        beam: Option<u32>,
+        /// First sample of the batch
+        #[arg(long, default_value_t = 0, requires = "beam")]
+        start: u64,
+        /// Samples in the batch. The default is the rest of the beam
+        #[arg(long, requires = "beam")]
+        count: Option<u64>,
+        #[command(flatten)]
+        look: Look,
+    },
+    /// Add raw canvases of the same view together
+    Merge {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Turn a raw canvas into a PNG
+    Develop {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[command(flatten)]
+        look: Look,
+    },
+    /// Debug: print the first c samples of a beam as CSV
+    Samples {
+        project: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        beam: u32,
+        #[arg(long, default_value_t = 0)]
+        start: u64,
+        #[arg(long, default_value_t = 1000)]
+        count: u64,
+    },
+    /// Debug: print one sample's fate and its 64-bit orbit as CSV
+    Orbit {
+        project: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        beam: u32,
+        sample: u64,
+        /// Print at most this many points
+        #[arg(long, default_value_t = 1000)]
+        limit: u64,
+    },
+}
+
+#[derive(clap::Args)]
+struct Look {
+    /// Brightness multiplier
+    #[arg(long, default_value_t = 1.0)]
+    exposure: f64,
+    /// This share of non-empty cells reaches full brightness, in percent
+    #[arg(long, default_value_t = 0.1)]
+    clip: f64,
+}
+
+fn read_project(path: &Path) -> Result<Project> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
+    Project::from_toml(&text).map_err(|e| anyhow!("{path:?}: {e}"))
+}
+
+fn read_canvas(path: &Path) -> Result<Exposure> {
+    let file = File::open(path).with_context(|| format!("opening {path:?}"))?;
+    Exposure::read(BufReader::new(file)).with_context(|| format!("reading {path:?}"))
+}
+
+/// Writes next to the target first, so an interrupted save cannot destroy an
+/// earlier result.
+fn write_canvas(path: &Path, e: &Exposure) -> Result<()> {
+    let part = path.with_extension("part");
+    e.write(BufWriter::new(File::create(&part)?))?;
+    std::fs::rename(&part, path)?;
+    Ok(())
+}
+
+fn write_png(path: &Path, e: &Exposure, look: &Look) -> Result<()> {
+    let mut lit: Vec<u64> = e.counts.iter().copied().filter(|c| *c > 0).collect();
+    // One white level for all channels, so the emulsion's colours are kept
+    let white = if lit.is_empty() {
+        1.0
+    } else {
+        let skip = (lit.len() as f64 * look.clip.clamp(0.0, 100.0) / 100.0) as usize;
+        let at = lit.len() - 1 - skip.min(lit.len() - 1);
+        *lit.select_nth_unstable(at).1 as f64
+    };
+    let pixels: Vec<u8> = e
+        .counts
+        .iter()
+        .map(|c| {
+            // The curve from the original raindraw.m: sqrt(x * (2 - x))
+            let x = (*c as f64 / white * look.exposure).min(1.0);
+            ((x * (2.0 - x)).sqrt() * 255.0).round() as u8
+        })
+        .collect();
+    let file = BufWriter::new(File::create(path).with_context(|| format!("creating {path:?}"))?);
+    let mut enc = png::Encoder::new(file, e.header.width, e.header.height);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&pixels)?;
+    Ok(())
+}
+
+fn render(
+    path: &Path,
+    output: &Path,
+    beam: Option<u32>,
+    start: u64,
+    count: Option<u64>,
+    look: &Look,
+) -> Result<()> {
+    let project = read_project(path)?;
+    let ranges: Vec<Range> = match beam {
+        None => (0..)
+            .zip(&project.beams)
+            .map(|(beam, b)| Range { beam, start: 0, count: b.samples })
+            .collect(),
+        Some(beam) => {
+            let def = project.beams.get(beam as usize).context("there is no such beam")?;
+            let count = count.unwrap_or(def.samples.saturating_sub(start));
+            vec![Range { beam, start, count }]
+        }
+    };
+    let total: u64 = ranges.iter().map(|r| r.count).sum();
+    if total == 0 {
+        bail!("there are no samples to render");
+    }
+    std::fs::create_dir_all(output)?;
+    let views = project.views.clone();
+    let mut renderer = Renderer::new(project).map_err(|e| anyhow!(e))?;
+    let begun = Instant::now();
+    let mut spoke = begun;
+    let mut stats = Stats::default();
+    let step = (total / 200).clamp(1 << 14, 1 << 24);
+    for r in ranges {
+        let mut done = 0;
+        while done < r.count {
+            let n = step.min(r.count - done);
+            let part = Range { beam: r.beam, start: r.start + done, count: n };
+            stats = stats.add(&renderer.expose(part).map_err(|e| anyhow!(e))?);
+            done += n;
+            if spoke.elapsed() > Duration::from_secs(5) {
+                spoke = Instant::now();
+                let share = stats.samples as f64 / total as f64;
+                let left = begun.elapsed().as_secs_f64() * (1.0 / share - 1.0);
+                eprintln!("{:5.1}% done, about {left:.0} s left", share * 100.0);
+            }
+        }
+    }
+    for (view, e) in views.iter().zip(renderer.exposures()) {
+        write_canvas(&output.join(format!("{}.rain", view.name)), &e)?;
+        write_png(&output.join(format!("{}.png", view.name)), &e, look)?;
+    }
+    eprintln!("finished in {:.1} s", begun.elapsed().as_secs_f64());
+    eprintln!("samples          {}", stats.samples);
+    eprintln!("escaped, drawn   {}", stats.escaped);
+    eprintln!("never escape     {}", stats.repeats);
+    eprintln!("undecided at cap {}", stats.capped);
+    eprintln!("Z points         {}", stats.points);
+    eprintln!("photons landed   {}", stats.landed);
+    for (d, n) in stats.by_decade.iter().enumerate().filter(|(_, n)| **n > 0) {
+        eprintln!("escape time from 1e{d}: {n}");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Render { project, output, beam, start, count, look } => {
+            render(&project, &output, beam, start, count, &look)
+        }
+        Command::Merge { inputs, output } => {
+            let mut sum = read_canvas(&inputs[0])?;
+            for path in &inputs[1..] {
+                sum.merge(&read_canvas(path)?).map_err(|e| anyhow!("{path:?}: {e}"))?;
+            }
+            write_canvas(&output, &sum)
+        }
+        Command::Develop { input, output, look } => {
+            write_png(&output, &read_canvas(&input)?, &look)
+        }
+        Command::Samples { project, beam, start, count } => {
+            let project = read_project(&project)?;
+            let def = project.beams.get(beam as usize).context("there is no such beam")?;
+            let sampler = Beam::new(&def.seed, def.shape.clone());
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            writeln!(out, "sample,r,i,j,k")?;
+            for n in start..start.saturating_add(count) {
+                let [r, i, j, k] = sampler.sample(n);
+                writeln!(out, "{n},{r},{i},{j},{k}")?;
+            }
+            Ok(())
+        }
+        Command::Orbit { project, beam, sample, limit } => {
+            let project = read_project(&project)?;
+            let def = project.beams.get(beam as usize).context("there is no such beam")?;
+            let c = Beam::new(&def.seed, def.shape.clone()).sample(sample);
+            let f = &project.fractal;
+            let fate =
+                kernel::classify(c, f.bailout * f.bailout, f.max_iterations, &mut Vec::new());
+            eprintln!("{fate:?}");
+            let end = match fate {
+                kernel::Fate::Escaped(n) => n.min(limit),
+                _ => limit,
+            };
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            writeln!(out, "n,r,i,j,k")?;
+            let mut result = Ok(());
+            kernel::replay(c, c, 1, end + 1, |n, [r, i, j, k]| {
+                if result.is_ok() {
+                    result = writeln!(out, "{n},{r},{i},{j},{k}");
+                }
+            });
+            Ok(result?)
+        }
+    }
+}
