@@ -1,0 +1,48 @@
+# For `rainbrot scene --kind lights`: depth in 4D grows to the right, and depth in
+# 3D grows upwards, so the middle light is the sharp one.
+[fractal]
+max_iterations = 100000
+bailout = 4.0
+precision = "f64"
+
+[[beam]]
+seed = "first light"
+samples = 20000000
+shape = "uniform"
+min = [-2.5, -2.0, -2.0, -2.0]
+max = [ 1.5,  2.0,  2.0,  2.0]
+
+[photons]
+seed = "first photons"
+secondary_gain = 4.0
+tertiary_gain = 4.0
+
+[[emulsion]]
+escape_time = 10
+rgb = [0.0, 0.0, 0.0]
+
+[[emulsion]]
+escape_time = 100
+rgb = [0.1, 0.4, 2.0]
+
+[[emulsion]]
+escape_time = 2000
+rgb = [0.3, 1.0, 0.4]
+
+[[emulsion]]
+escape_time = 50000
+rgb = [0.6, 0.1, 0.02]
+
+[[view]]
+name = "lens-test"
+width = 800
+height = 800
+span = 4.0
+
+[view.camera4]
+position = [0.0, 0.0, 0.0, -4.0]
+lens = { focus = "flat", distance = 4.0, aperture = 0.25, ripple = 0.004 }
+
+[view.camera3]
+position = [0.0, 0.0, -4.0]
+lens = { focus = "flat", distance = 4.0, aperture = 0.25, ripple = 0.004 }

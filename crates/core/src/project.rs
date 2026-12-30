@@ -114,6 +114,10 @@ impl Project {
             Camera::<4>::new(&v.camera4, "rijk")?;
             Camera::<3>::new(&v.camera3, "xyz")?;
         }
+        let brightest = self.emulsion.iter().flat_map(|s| s.rgb).fold(0.0, f64::max);
+        if brightest * ph.tertiary_gain > 4e9 {
+            return Err("tertiary gain times the brightest colour must stay below 4 billion".into());
+        }
         Emulsion::new(&self.emulsion)?;
         Ok(())
     }

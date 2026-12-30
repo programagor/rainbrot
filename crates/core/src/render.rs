@@ -1,11 +1,12 @@
 //! Runs the whole pipeline over ranges of samples.
 
 use crate::beam::Beam;
-use crate::camera::Camera;
+use crate::camera::{Camera, CameraDef};
 use crate::canvas::{Canvas, Exposure, Header, Range};
-use crate::emulsion::Emulsion;
+use crate::emulsion::{Emulsion, Energy};
 use crate::fixed::Fixed;
 use crate::kernel::{classify, replay, Fate, Quat, Real, CHECKPOINT_EVERY};
+use crate::lens::{scatter2, scatter3, Pattern};
 use crate::project::{Precision, Project};
 use crate::rng::{key_from_seed, random_round, Draw, PhotonRng};
 use rayon::prelude::*;
@@ -46,6 +47,11 @@ struct Film {
     canvas: Canvas,
     /// Pixels per unit.
     scale: f64,
+    /// Scatter tables, for the cameras that have a lens.
+    ball: Option<&'static Pattern>,
+    disk: Option<&'static Pattern>,
+    ripple4: f64,
+    ripple3: f64,
 }
 
 impl Film {
@@ -78,9 +84,14 @@ impl Renderer {
             .views
             .iter()
             .map(|v| {
+                let ripple = |c: &CameraDef| c.lens.as_ref().map_or(0.0, |l| l.ripple);
                 Ok(Film {
                     camera4: Camera::new(&v.camera4, "rijk")?,
                     camera3: Camera::new(&v.camera3, "xyz")?,
+                    ball: v.camera4.lens.as_ref().map(|_| Pattern::get(3)),
+                    disk: v.camera3.lens.as_ref().map(|_| Pattern::get(2)),
+                    ripple4: ripple(&v.camera4),
+                    ripple3: ripple(&v.camera3),
                     canvas: Canvas::new(v.width, v.height),
                     scale: v.height as f64 / v.span,
                 })
@@ -172,8 +183,8 @@ impl Renderer {
         // left out, since it would only draw the shape of the beam.
         let points = escape.saturating_sub(2);
         stats.points += points;
-        let gains = self.emulsion.rgb(escape).map(|v| v * self.project.photons.tertiary_gain);
-        if points == 0 || gains == [0.0; 3] {
+        let energy = self.energy(escape);
+        if points == 0 || energy.rgb == [0.0; 3] {
             return;
         }
         let rng = PhotonRng::new(&self.photon_key, beam, sample);
@@ -183,7 +194,7 @@ impl Renderer {
             let mut landed = 0;
             replay(c, checkpoints[m], from, to, |n, z| {
                 if n >= 2 {
-                    landed += self.expose_point(&rng, n, z.map(T::to_f64), gains);
+                    landed += self.expose_point(&rng, n, z.map(T::to_f64), &energy);
                 }
             });
             landed
@@ -196,29 +207,94 @@ impl Renderer {
         };
     }
 
+    /// Debug: sends hand-made 4D points through everything after the kernel, as
+    /// if each belonged to an orbit with the given escape time.
+    pub fn expose_scene(&self, points: &[([f64; 4], u64)]) -> u64 {
+        points
+            .par_iter()
+            .enumerate()
+            .map(|(n, (z, escape))| {
+                let rng = PhotonRng::new(&self.photon_key, u32::MAX, n as u64);
+                self.expose_point(&rng, 0, *z, &self.energy(*escape))
+            })
+            .sum()
+    }
+
+    /// The emulsion's answer, with the tertiary gain already in the colours.
+    fn energy(&self, escape: u64) -> Energy {
+        let mut e = self.emulsion.energy(escape);
+        e.rgb = e.rgb.map(|v| v * self.project.photons.tertiary_gain);
+        e
+    }
+
     /// One Z point through both cameras. Returns the photons that landed.
     #[inline(always)]
-    fn expose_point(&self, rng: &PhotonRng, n: u64, z: [f64; 4], gains: [f64; 3]) -> u64 {
-        let gain2 = self.project.photons.secondary_gain;
-        let secondaries = random_round(gain2, rng.draw(Draw::SecondaryCount, n, 0, 0)[0]);
+    fn expose_point(&self, rng: &PhotonRng, n: u64, z: [f64; 4], energy: &Energy) -> u64 {
+        let gain = self.project.photons.secondary_gain;
+        let secondaries = random_round(gain, rng.draw(Draw::SecondaryCount, n, 0, 0)[0]);
+        self.films.iter().map(|f| f.expose(rng, n, z, energy, secondaries)).sum()
+    }
+}
+
+impl Film {
+    #[inline(always)]
+    fn expose(
+        &self,
+        rng: &PhotonRng,
+        n: u64,
+        z: [f64; 4],
+        energy: &Energy,
+        secondaries: u64,
+    ) -> u64 {
+        let Some([x, y, w, blur4]) = self.camera4.see(z) else { return 0 };
+        let Some(ball) = self.ball else {
+            // Every secondary is in the same place, so look at it only once
+            let Some(place) = self.camera3.see([x, y, w]) else { return 0 };
+            return (0..secondaries).map(|s| self.develop(rng, n, s as u32, place, energy)).sum();
+        };
+        let ripple = self.ripple4 * energy.wavelength;
         let mut landed = 0;
-        for film in &self.films {
-            // No blur yet, so every secondary lands in the same place, and a
-            // point outside the view can be dropped before making photons.
-            let (p3, _depth4) = film.camera4.project(z);
-            let (p2, _depth3) = film.camera3.project(p3);
-            let Some((x, y)) = film.pixel(p2) else { continue };
-            let mut photons = [0u64; 3];
-            for s in 0..secondaries {
-                let bits = rng.draw(Draw::TertiaryCount, n, s as u32, 0);
-                for ch in 0..3 {
-                    photons[ch] += random_round(gains[ch], bits[ch]);
-                }
+        for s in 0..secondaries as u32 {
+            let d = scatter3(ball, blur4, ripple, rng.draw(Draw::SecondaryPlace, n, s, 0));
+            if let Some(place) = self.camera3.see([x + d[0], y + d[1], w + d[2]]) {
+                landed += self.develop(rng, n, s, place, energy);
             }
-            for ch in 0..3 {
-                if photons[ch] > 0 {
-                    film.canvas.add(x, y, ch, photons[ch]);
-                    landed += photons[ch];
+        }
+        landed
+    }
+
+    /// Turns one secondary photon into tertiary photons on the canvas. `place`
+    /// is its sharp position on the 2D sensor and its blur radius.
+    #[inline(always)]
+    fn develop(&self, rng: &PhotonRng, n: u64, s: u32, place: [f64; 3], energy: &Energy) -> u64 {
+        let [x, y, blur] = place;
+        let ripple = self.ripple3 * energy.wavelength;
+        // Skip secondaries whose photons all miss, before making the photons
+        let reach = if self.disk.is_some() { Pattern::reach(blur, ripple) } else { 0.0 };
+        let half = |cells: u32| 0.5 * cells as f64 / self.scale + reach;
+        if !(x.abs() <= half(self.canvas.width) && y.abs() <= half(self.canvas.height)) {
+            return 0;
+        }
+        let bits = rng.draw(Draw::TertiaryCount, n, s, 0);
+        let mut landed = 0;
+        for (ch, what) in
+            [Draw::TertiaryPlaceRed, Draw::TertiaryPlaceGreen, Draw::TertiaryPlaceBlue]
+                .into_iter()
+                .enumerate()
+        {
+            let photons = random_round(energy.rgb[ch], bits[ch]);
+            let Some(disk) = self.disk else {
+                if let (Some((px, py)), true) = (self.pixel([x, y]), photons > 0) {
+                    self.canvas.add(px, py, ch, photons);
+                    landed += photons;
+                }
+                continue;
+            };
+            for t in 0..photons as u32 {
+                let d = scatter2(disk, blur, ripple, rng.draw(what, n, s, t));
+                if let Some((px, py)) = self.pixel([x + d[0], y + d[1]]) {
+                    self.canvas.add(px, py, ch, 1);
+                    landed += 1;
                 }
             }
         }

@@ -1,0 +1,75 @@
+# Both kinds of bokeh, next to the same view without them.
+[fractal]
+max_iterations = 100000
+bailout = 4.0
+precision = "f64"
+
+[[beam]]
+seed = "first light"
+samples = 40000000
+shape = "uniform"
+min = [-2.5, -2.0, -2.0, -2.0]
+max = [ 1.5,  2.0,  2.0,  2.0]
+
+[photons]
+seed = "first photons"
+secondary_gain = 1.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 10
+rgb = [0.0, 0.0, 0.0]
+wavelength = 0.5
+
+[[emulsion]]
+escape_time = 100
+rgb = [0.1, 0.4, 2.0]
+wavelength = 0.7
+
+[[emulsion]]
+escape_time = 2000
+rgb = [0.3, 1.0, 0.4]
+wavelength = 1.0
+
+[[emulsion]]
+escape_time = 50000
+rgb = [0.6, 0.1, 0.02]
+wavelength = 1.5
+
+[[view]]
+name = "sharp"
+width = 800
+height = 800
+span = 3.6
+
+[view.camera4]
+position = [-2.4075, 0.0000, 0.0000, -2.8670]
+turns = [{ plane = "rk", degrees = 35 }, { plane = "ij", degrees = 25 }]
+projection = "perspective"
+focal_length = 3.5
+
+[view.camera3]
+position = [-1.8794, -1.3681, -3.2552]
+turns = [{ plane = "xz", degrees = 30 }, { plane = "yz", degrees = 20 }]
+projection = "perspective"
+focal_length = 4.0
+
+[[view]]
+name = "bokeh"
+width = 800
+height = 800
+span = 3.6
+
+[view.camera4]
+position = [-2.4075, 0.0000, 0.0000, -2.8670]
+turns = [{ plane = "rk", degrees = 35 }, { plane = "ij", degrees = 25 }]
+projection = "perspective"
+focal_length = 3.5
+lens = { focus = "shell", distance = 3.2, aperture = 0.12, ripple = 0.003 }
+
+[view.camera3]
+position = [-1.8794, -1.3681, -3.2552]
+turns = [{ plane = "xz", degrees = 30 }, { plane = "yz", degrees = 20 }]
+projection = "perspective"
+focal_length = 4.0
+lens = { focus = "flat", distance = 3.8, aperture = 0.15, ripple = 0.003 }

@@ -58,6 +58,22 @@ enum Command {
         #[command(flatten)]
         look: Look,
     },
+    /// Debug: send a hand-made scene through a project's cameras and lenses
+    Scene {
+        project: PathBuf,
+        #[arg(long, value_enum, default_value_t = SceneKind::Tesseract)]
+        kind: SceneKind,
+        /// Half the width of the scene
+        #[arg(long, default_value_t = 1.0)]
+        size: f64,
+        /// Escape time the photons carry, which sets colour and ripple
+        #[arg(long, default_value_t = 1000)]
+        escape_time: u64,
+        #[arg(short, long, default_value = "out")]
+        output: PathBuf,
+        #[command(flatten)]
+        look: Look,
+    },
     /// Debug: print the first c samples of a beam as CSV
     Samples {
         project: PathBuf,
@@ -78,6 +94,45 @@ enum Command {
         #[arg(long, default_value_t = 1000)]
         limit: u64,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SceneKind {
+    /// The 32 edges of a 4D cube
+    Tesseract,
+    /// A 5 x 5 grid of points: depth in 4D (k) grows to the right, and depth in
+    /// 3D (j) grows upwards
+    Lights,
+}
+
+/// Points of a debug scene, centred on the origin.
+fn scene_points(kind: SceneKind, size: f64) -> Vec<[f64; 4]> {
+    match kind {
+        SceneKind::Tesseract => (0..4)
+            .flat_map(|axis| (0..8u32).map(move |corner| (axis, corner)))
+            .flat_map(|(axis, corner)| {
+                (0..=4000).map(move |t| {
+                    let mut p = [0.0; 4];
+                    let mut bit = 0;
+                    for (i, x) in p.iter_mut().enumerate() {
+                        if i == axis {
+                            *x = size * (t as f64 / 2000.0 - 1.0);
+                        } else {
+                            *x = if corner >> bit & 1 == 1 { size } else { -size };
+                            bit += 1;
+                        }
+                    }
+                    p
+                })
+            })
+            .collect(),
+        SceneKind::Lights => (0..25)
+            .flat_map(|n| {
+                let (a, b) = ((n % 5) as f64 / 2.0 - 1.0, (n / 5) as f64 / 2.0 - 1.0);
+                std::iter::repeat_n([a * size, b * size, b * size, a * size], 20_000)
+            })
+            .collect(),
+    }
 }
 
 #[derive(clap::Args)]
@@ -251,6 +306,19 @@ fn main() -> Result<()> {
         Command::Compare { inputs } => compare(&inputs),
         Command::Develop { input, output, look } => {
             write_png(&output, &read_canvas(&input)?, &look)
+        }
+        Command::Scene { project, kind, size, escape_time, output, look } => {
+            let project = read_project(&project)?;
+            let views = project.views.clone();
+            let renderer = Renderer::new(project).map_err(|e| anyhow!(e))?;
+            let points: Vec<_> =
+                scene_points(kind, size).into_iter().map(|p| (p, escape_time.max(1))).collect();
+            println!("photons landed {}", renderer.expose_scene(&points));
+            std::fs::create_dir_all(&output)?;
+            for (view, e) in views.iter().zip(renderer.exposures()) {
+                write_png(&output.join(format!("{}-scene.png", view.name)), &e, &look)?;
+            }
+            Ok(())
         }
         Command::Samples { project, beam, start, count } => {
             let project = read_project(&project)?;

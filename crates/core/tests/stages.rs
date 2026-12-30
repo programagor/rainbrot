@@ -244,15 +244,15 @@ fn cameras_put_known_points_where_expected() {
     )
     .unwrap();
     // Relative (2, 5, 6, 7); r turns onto k, and k onto -r
-    let (p, depth) = cam4.project([3.0, 5.0, 6.0, 7.0]);
-    for (got, want) in [p[0], p[1], p[2], depth].iter().zip([-7.0, 5.0, 6.0, 2.0]) {
+    let [a, b, c, depth] = cam4.view([3.0, 5.0, 6.0, 7.0]);
+    for (got, want) in [a, b, c, depth].iter().zip([-7.0, 5.0, 6.0, 2.0]) {
         assert!((got - want).abs() < 1e-12);
     }
     let cam3 =
         Camera::<3>::new(&CameraDef { turns: vec![turn("xy", 90.0)], ..Default::default() }, "xyz")
             .unwrap();
-    let (p, depth) = cam3.project([1.0, 0.0, 4.0]);
-    assert!(p[0].abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12 && depth == 4.0);
+    let [x, y, blur] = cam3.see([1.0, 0.0, 4.0]).unwrap();
+    assert!(x.abs() < 1e-12 && (y - 1.0).abs() < 1e-12 && blur == 0.0);
     let wrong = CameraDef { turns: vec![turn("xx", 1.0)], ..Default::default() };
     assert!(Camera::<3>::new(&wrong, "xyz").is_err());
 }
@@ -274,7 +274,7 @@ fn combined_turns_preserve_lengths() {
 
 #[test]
 fn emulsion_interpolates_over_the_logarithm() {
-    let stop = |escape_time, rgb| Stop { escape_time, rgb };
+    let stop = |escape_time, rgb| Stop { escape_time, rgb, wavelength: escape_time };
     let e = Emulsion::new(&[
         stop(10.0, [0.0, 1.0, 2.0]),
         stop(1000.0, [1.0, 1.0, 0.0]),
@@ -282,8 +282,8 @@ fn emulsion_interpolates_over_the_logarithm() {
     ])
     .unwrap();
     let near = |t, want: [f64; 3]| {
-        for (g, w) in e.rgb(t).iter().zip(want) {
-            assert!((g - w).abs() < 1e-12, "{t}: {:?}", e.rgb(t));
+        for (g, w) in e.energy(t).rgb.iter().zip(want) {
+            assert!((g - w).abs() < 1e-12, "{t}: {:?}", e.energy(t));
         }
     };
     near(1, [0.0, 1.0, 2.0]);
@@ -291,6 +291,7 @@ fn emulsion_interpolates_over_the_logarithm() {
     near(100, [0.5, 1.0, 1.0]);
     near(1000, [1.0, 1.0, 0.0]);
     near(1_000_000, [5.0, 0.0, 0.0]);
+    assert!((e.energy(100).wavelength - 505.0).abs() < 1e-9);
     assert!(Emulsion::new(&[stop(5.0, [0.0; 3]), stop(5.0, [1.0; 3])]).is_err());
 }
 
@@ -443,7 +444,7 @@ fn an_orbit_longer_than_a_checkpoint_draws_every_point_once() {
     p.beams[0].shape = BeamShape::Uniform { min: c, max: c };
     p.photons.secondary_gain = 1.0;
     p.photons.tertiary_gain = 1.0;
-    p.emulsion = vec![Stop { escape_time: 1.0, rgb: [1.0; 3] }];
+    p.emulsion = vec![Stop { escape_time: 1.0, rgb: [1.0; 3], wavelength: 1.0 }];
     let (out, stats) = render(&p, &[(0, 0, 1)]);
     let expected = std::f64::consts::PI / 1e-12f64.sqrt();
     assert!((stats.points as f64 / expected - 1.0).abs() < 0.001, "{} points", stats.points);

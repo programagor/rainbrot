@@ -92,6 +92,11 @@ pub struct PhotonRng {
 pub enum Draw {
     SecondaryCount = 0,
     TertiaryCount = 1,
+    SecondaryPlace = 2,
+    /// Followed by one value for each colour channel.
+    TertiaryPlaceRed = 3,
+    TertiaryPlaceGreen = 4,
+    TertiaryPlaceBlue = 5,
 }
 
 impl PhotonRng {

@@ -7,6 +7,7 @@ pub mod canvas;
 pub mod emulsion;
 pub mod fixed;
 pub mod kernel;
+pub mod lens;
 pub mod project;
 pub mod render;
 pub mod rng;

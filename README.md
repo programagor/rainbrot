@@ -23,6 +23,7 @@ The `.rain` format differs from the 2D version's.
 | `merge a.rain b.rain -o sum.rain` | Adds batches, and refuses any sample counted twice |
 | `develop sum.rain -o sum.png --exposure 2` | Makes a PNG with another brightness |
 | `compare a.rain b.rain c.rain` | Measures how far each canvas is from the first |
+| `scene project.toml --kind tesseract` | Sends a test scene through the cameras (or `--kind lights`) |
 | `samples project.toml` | Prints c values as CSV |
 | `orbit project.toml 42` | Prints the orbit of sample 42 as CSV |
 
@@ -34,9 +35,16 @@ The `.rain` format differs from the 2D version's.
   of sample numbers, and splitting them differently gives identical canvases.
 - The last camera coordinate is the viewing axis. Turns are applied in order.
 
+- A lens blurs each point by how far it is from the focus: a `shell` around the
+  camera or a `flat` depth. Its `ripple` is multiplied by the emulsion's
+  `wavelength`, so diffraction rings follow escape time.
+- Projections: `orthographic`, `perspective`, `equidistant`, `stereographic`,
+  `mirror-ball` and `equal-volume` (also written `equal-area`).
+
 Working so far: c beams, 32 and 64-bit floating-point kernels, 128, 256 and 512-bit
-fixed-point kernels, orthographic cameras, photon
-gains, the emulsion ramp and mergeable canvases. Not there yet: other projections, bokeh, the GPU, the explorer and the coordinator.
+fixed-point kernels, all camera projections, both bokeh stages, photon gains, the
+emulsion ramp and mergeable canvases. Not there yet: the GPU, the explorer and the
+coordinator.
 
 ## The 2D version
 
