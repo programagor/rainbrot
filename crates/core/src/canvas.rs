@@ -24,6 +24,10 @@ impl Canvas {
         self.cells[i].fetch_add(photons, Ordering::Relaxed);
     }
 
+    pub fn clear(&self) {
+        self.cells.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+    }
+
     pub fn counts(&self) -> Vec<u64> {
         self.cells.iter().map(|c| c.load(Ordering::Relaxed)).collect()
     }

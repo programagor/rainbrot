@@ -3,9 +3,11 @@ use clap::{Parser, Subcommand};
 use rainbrot_core::animation::Movie;
 use rainbrot_core::beam::Beam;
 use rainbrot_core::canvas::{Exposure, Range};
+use rainbrot_core::develop;
 use rainbrot_core::kernel;
 use rainbrot_core::project::Project;
 use rainbrot_core::render::{Renderer, Stats};
+use rainbrot_core::scene;
 use rainbrot_gpu::GpuRenderer;
 mod animate;
 
@@ -155,36 +157,6 @@ enum SceneKind {
     Lights,
 }
 
-/// Points of a debug scene, centred on the origin.
-fn scene_points(kind: SceneKind, size: f64) -> Vec<[f64; 4]> {
-    match kind {
-        SceneKind::Tesseract => (0..4)
-            .flat_map(|axis| (0..8u32).map(move |corner| (axis, corner)))
-            .flat_map(|(axis, corner)| {
-                (0..=4000).map(move |t| {
-                    let mut p = [0.0; 4];
-                    let mut bit = 0;
-                    for (i, x) in p.iter_mut().enumerate() {
-                        if i == axis {
-                            *x = size * (t as f64 / 2000.0 - 1.0);
-                        } else {
-                            *x = if corner >> bit & 1 == 1 { size } else { -size };
-                            bit += 1;
-                        }
-                    }
-                    p
-                })
-            })
-            .collect(),
-        SceneKind::Lights => (0..25)
-            .flat_map(|n| {
-                let (a, b) = ((n % 5) as f64 / 2.0 - 1.0, (n / 5) as f64 / 2.0 - 1.0);
-                std::iter::repeat_n([a * size, b * size, b * size, a * size], 20_000)
-            })
-            .collect(),
-    }
-}
-
 #[derive(clap::Args)]
 struct GpuChoice {
     /// Use the first GPU with this in its name. The default prefers a real GPU
@@ -242,17 +214,8 @@ fn write_canvas(path: &Path, e: &Exposure) -> Result<()> {
     Ok(())
 }
 
-/// The count that reaches full brightness.
 fn white_level(e: &Exposure, look: &Look) -> f64 {
-    let mut lit: Vec<u64> = e.counts.iter().copied().filter(|c| *c > 0).collect();
-    // One white level for all channels, so the emulsion's colours are kept
-    if lit.is_empty() {
-        1.0
-    } else {
-        let skip = (lit.len() as f64 * look.clip.clamp(0.0, 100.0) / 100.0) as usize;
-        let at = lit.len() - 1 - skip.min(lit.len() - 1);
-        *lit.select_nth_unstable(at).1 as f64
-    }
+    develop::white_level(&e.counts, look.clip)
 }
 
 fn write_png(path: &Path, e: &Exposure, look: &Look) -> Result<()> {
@@ -260,15 +223,7 @@ fn write_png(path: &Path, e: &Exposure, look: &Look) -> Result<()> {
 }
 
 fn write_png_with(path: &Path, e: &Exposure, white: f64, look: &Look) -> Result<()> {
-    let pixels: Vec<u8> = e
-        .counts
-        .iter()
-        .map(|c| {
-            // The curve from the original raindraw.m: sqrt(x * (2 - x))
-            let x = (*c as f64 / white * look.exposure).min(1.0);
-            ((x * (2.0 - x)).sqrt() * 255.0).round() as u8
-        })
-        .collect();
+    let pixels = develop::develop(&e.counts, white, look.exposure);
     let file = BufWriter::new(File::create(path).with_context(|| format!("creating {path:?}"))?);
     let mut enc = png::Encoder::new(file, e.header.width, e.header.height);
     enc.set_color(png::ColorType::Rgb);
@@ -465,7 +420,10 @@ fn main() -> Result<()> {
             let views = project.views.clone();
             let renderer = Renderer::new(project).map_err(|e| anyhow!(e))?;
             let points: Vec<_> =
-                scene_points(kind, size).into_iter().map(|p| (p, escape_time.max(1))).collect();
+                match kind {
+                SceneKind::Tesseract => scene::tesseract(size),
+                SceneKind::Lights => scene::lights(size),
+            }.into_iter().map(|p| (p, escape_time.max(1))).collect();
             println!("photons landed {}", renderer.expose_scene(&points));
             std::fs::create_dir_all(&output)?;
             for (view, e) in views.iter().zip(renderer.exposures()) {

@@ -17,7 +17,7 @@ use rainbrot_core::canvas::{join_ranges, Exposure, Header, Range};
 use rainbrot_core::kernel::{Fate, Orbit, Real, CHECKPOINT_EVERY};
 use rainbrot_core::lens::Pattern;
 use rainbrot_core::project::{Precision, Project};
-use rainbrot_core::render::Stats;
+use rainbrot_core::render::{Known, Stats};
 use host::{Host, Shared, Tracked};
 use std::time::{Duration, Instant};
 
@@ -146,6 +146,39 @@ impl CameraData {
     }
 }
 
+fn any_lens(p: &Project) -> bool {
+    p.views.iter().any(|v| v.camera4.lens.is_some() || v.camera3.lens.is_some())
+}
+
+fn check_gain(p: &Project) -> Result<(), String> {
+    let brightest = p.emulsion.iter().flat_map(|s| s.rgb).fold(0.0, f64::max);
+    if brightest * p.photons.tertiary_gain > MAX_TERTIARY {
+        return Err(format!(
+            "on the GPU, tertiary gain times the brightest colour must be at most {MAX_TERTIARY}"
+        ));
+    }
+    Ok(())
+}
+
+/// The views, with their canvases one after another in one buffer, and how many
+/// cells that buffer needs.
+fn view_data(project: &Project) -> Result<(Vec<ViewData>, u64), String> {
+    let mut cells = 0u64;
+    let mut views = Vec::new();
+    for v in &project.views {
+        views.push(ViewData {
+            camera4: CameraData::new::<4>(&v.camera4, "rijk")?,
+            camera3: CameraData::new::<3>(&v.camera3, "xyz")?,
+            scale: (v.height as f64 / v.span) as f32,
+            first_cell: cells as u32,
+            width: v.width,
+            height: v.height,
+        });
+        cells += v.width as u64 * v.height as u64 * 3;
+    }
+    Ok((views, cells))
+}
+
 /// The certain part of a photon count, and the chance of one more in units of
 /// 2^-32. Agrees with `random_round` for every random number.
 fn split_gain(x: f64) -> (u32, u32) {
@@ -210,6 +243,7 @@ pub struct GpuRenderer {
     pub photon_timing: PassTiming,
     classify: Pass,
     photons: Pass,
+    views: wgpu::Buffer,
     pieces: wgpu::Buffer,
     canvas: wgpu::Buffer,
     ranges: Vec<Range>,
@@ -225,12 +259,7 @@ impl GpuRenderer {
             Precision::F64 => true,
             _ => return Err("the GPU renderer has no wide fixed-point kernels yet".into()),
         };
-        let brightest = project.emulsion.iter().flat_map(|s| s.rgb).fold(0.0, f64::max);
-        if brightest * project.photons.tertiary_gain > MAX_TERTIARY {
-            return Err(format!(
-                "on the GPU, tertiary gain times the brightest colour must be at most {MAX_TERTIARY}"
-            ));
-        }
+        check_gain(&project)?;
         let slots = slots.max(1).next_multiple_of(64);
         pollster::block_on(Self::open(project, device, slots, double))
     }
@@ -277,20 +306,7 @@ impl GpuRenderer {
             .await
             .map_err(|e| e.to_string())?;
 
-        // The views, with their canvases one after another in one buffer
-        let mut cells = 0u64;
-        let mut views = Vec::new();
-        for v in &project.views {
-            views.push(ViewData {
-                camera4: CameraData::new::<4>(&v.camera4, "rijk")?,
-                camera3: CameraData::new::<3>(&v.camera3, "xyz")?,
-                scale: (v.height as f64 / v.span) as f32,
-                first_cell: cells as u32,
-                width: v.width,
-                height: v.height,
-            });
-            cells += v.width as u64 * v.height as u64 * 3;
-        }
+        let (views, cells) = view_data(&project)?;
         let most = device.limits().max_storage_buffer_binding_size.min(1 << 33);
         if cells * 8 > most {
             return Err(format!(
@@ -301,9 +317,7 @@ impl GpuRenderer {
             ));
         }
 
-        let any_lens =
-            project.views.iter().any(|v| v.camera4.lens.is_some() || v.camera3.lens.is_some());
-        let (starts, shares) = if any_lens { pattern_tables() } else { (vec![0], vec![0]) };
+        let (starts, shares) = if any_lens(&project) { pattern_tables() } else { (vec![0], vec![0]) };
 
         use wgpu::BufferUsages as U;
         let filled = |label, data: &[u8]| {
@@ -322,7 +336,7 @@ impl GpuRenderer {
         let canvas = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("canvas"),
             size: cells * 8,
-            usage: U::STORAGE | U::COPY_SRC,
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
             mapped_at_creation: false,
         });
         let real = if double { 8 } else { 4 };
@@ -376,6 +390,7 @@ impl GpuRenderer {
             photon_timing: PassTiming::default(),
             classify,
             photons,
+            views,
             pieces,
             canvas,
             ranges: vec![],
@@ -404,6 +419,56 @@ impl GpuRenderer {
         mut progress: impl FnMut(u64),
     ) -> Result<Stats, String> {
         let shared = Shared::<T>::new(range, self.slots as usize, self.gpu_orbits);
+        self.share(shared, &mut progress)
+    }
+
+    /// Draws orbits that `rainbrot_core::render::find` returned for the same beams
+    /// and fractal. Returns how many photons landed.
+    pub fn draw(&mut self, orbits: &[Known]) -> Result<u64, String> {
+        let stats = match self.host.project.fractal.precision {
+            Precision::F32 => self.draw_as::<f32>(orbits),
+            _ => self.draw_as::<f64>(orbits),
+        }?;
+        Ok(stats.landed)
+    }
+
+    fn draw_as<T: GpuReal>(&mut self, orbits: &[Known]) -> Result<Stats, String> {
+        let shared = Shared::<T>::for_known(&self.host, orbits, self.slots as usize);
+        self.share(shared, &mut |_| ())
+    }
+
+    /// Changes everything but the size of the canvases, and empties them. Returns
+    /// false, without doing anything, if that needs a new renderer.
+    pub fn restage(&mut self, project: Project) -> Result<bool, String> {
+        project.check()?;
+        let old = &self.host.project;
+        let sizes = |p: &Project| p.views.iter().map(|v| (v.width, v.height)).collect::<Vec<_>>();
+        if sizes(old) != sizes(&project)
+            || old.fractal.precision != project.fractal.precision
+            || any_lens(old) != any_lens(&project)
+        {
+            return Ok(false);
+        }
+        check_gain(&project)?;
+        self.queue.write_buffer(&self.views, 0, bytemuck::cast_slice(&view_data(&project)?.0));
+        self.host = Host::new(project)?;
+        self.clear();
+        Ok(true)
+    }
+
+    /// Empties the canvases.
+    pub fn clear(&mut self) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&self.canvas, 0, None);
+        self.queue.submit([encoder.finish()]);
+        self.ranges.clear();
+    }
+
+    fn share<T: GpuReal>(
+        &mut self,
+        shared: Shared<T>,
+        progress: &mut impl FnMut(u64),
+    ) -> Result<Stats, String> {
         let host = self.host.clone();
         std::thread::scope(|scope| {
             for _ in 0..shared.workers {
@@ -411,7 +476,7 @@ impl GpuRenderer {
             }
             // Lets the workers go however this ends
             let _stop = shared.stop_on_drop();
-            self.feed(&host, &shared, &mut progress)
+            self.feed(&host, &shared, progress)
         })
     }
 

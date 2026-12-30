@@ -5,7 +5,7 @@ use crate::camera::{Camera, CameraDef};
 use crate::canvas::{Canvas, Exposure, Header, Range};
 use crate::emulsion::{Emulsion, Energy};
 use crate::fixed::Fixed;
-use crate::kernel::{classify, replay, Fate, Quat, Real, CHECKPOINT_EVERY};
+use crate::kernel::{Orbit, classify, replay, step, Fate, Quat, Real, CHECKPOINT_EVERY};
 use crate::lens::{scatter2, scatter3, Pattern};
 use crate::project::{Precision, Project};
 use crate::rng::{photon_key, random_round, Draw, PhotonRng};
@@ -27,6 +27,13 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Counts one escaping orbit.
+    pub fn count_escape(&mut self, escape: u64) {
+        self.escaped += 1;
+        self.by_decade[escape.ilog10() as usize] += 1;
+        self.points += escape.saturating_sub(2);
+    }
+
     pub fn add(mut self, o: &Stats) -> Stats {
         self.samples += o.samples;
         self.escaped += o.escaped;
@@ -39,6 +46,61 @@ impl Stats {
         }
         self
     }
+}
+
+/// An escaping orbit, which can be drawn again without another search.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Known {
+    pub beam: u32,
+    pub sample: u64,
+    pub c: [f64; 4],
+    pub escape: u64,
+}
+
+/// Searches a range of samples without drawing. Returns, in order, the escaping
+/// orbits that have points to draw.
+pub fn find(project: &Project, beams: &[Beam], range: Range) -> (Vec<Known>, Stats) {
+    match project.fractal.precision {
+        Precision::F32 => find_as::<f32>(project, beams, range),
+        Precision::F64 => find_as::<f64>(project, beams, range),
+        Precision::Fixed128 => find_as::<Fixed<2>>(project, beams, range),
+        Precision::Fixed256 => find_as::<Fixed<4>>(project, beams, range),
+        Precision::Fixed512 => find_as::<Fixed<8>>(project, beams, range),
+    }
+}
+
+fn find_as<T: Real>(project: &Project, beams: &[Beam], range: Range) -> (Vec<Known>, Stats) {
+    let f = &project.fractal;
+    let sampler = &beams[range.beam as usize];
+    let found: Vec<(Vec<Known>, Stats)> = (range.start..range.start + range.count)
+        .into_par_iter()
+        .fold(Default::default, |(mut known, mut stats): (Vec<Known>, Stats), sample| {
+            let c = sampler.sample(sample);
+            stats.samples += 1;
+            match Orbit::new(c.map(T::from_f64)).run(
+                f.bailout * f.bailout,
+                f.max_iterations,
+                u64::MAX,
+                |_| (),
+            ) {
+                Some(Fate::Escaped(escape)) => {
+                    stats.count_escape(escape);
+                    if escape > 2 {
+                        known.push(Known { beam: range.beam, sample, c, escape });
+                    }
+                }
+                Some(Fate::Repeats) => stats.repeats += 1,
+                _ => stats.capped += 1,
+            }
+            (known, stats)
+        })
+        .collect();
+    let mut all = (Vec::new(), Stats::default());
+    for (known, stats) in found {
+        all.0.extend(known);
+        all.1 = all.1.add(&stats);
+    }
+    all
 }
 
 struct Film {
@@ -177,15 +239,24 @@ impl Renderer {
                 return;
             }
         };
-        stats.escaped += 1;
-        stats.by_decade[escape.ilog10() as usize] += 1;
+        stats.count_escape(escape);
+        stats.landed += self.draw_orbit(beam, sample, c, escape, checkpoints);
+    }
+
+    /// Photons of one escaping orbit. Returns how many landed.
+    fn draw_orbit<T: Real>(
+        &self,
+        beam: u32,
+        sample: u64,
+        c: Quat<T>,
+        escape: u64,
+        checkpoints: &[Quat<T>],
+    ) -> u64 {
         // Drawn points are Z_2 up to the last one inside the bailout. Z_1 = c is
         // left out, since it would only draw the shape of the beam.
-        let points = escape.saturating_sub(2);
-        stats.points += points;
         let energy = self.energy(escape);
-        if points == 0 || energy.rgb == [0.0; 3] {
-            return;
+        if escape <= 2 || energy.rgb == [0.0; 3] {
+            return 0;
         }
         let rng = PhotonRng::new(&self.photon_key, beam, sample);
         let segment = |m: usize| {
@@ -200,11 +271,48 @@ impl Renderer {
             landed
         };
         let segments = (escape - 1).div_ceil(CHECKPOINT_EVERY) as usize;
-        stats.landed += if segments == 1 {
+        if segments == 1 {
             segment(0)
         } else {
             (0..segments).into_par_iter().map(segment).sum()
+        }
+    }
+
+    /// Draws orbits that `find` returned for the same beams and fractal. Returns
+    /// how many photons landed.
+    pub fn draw(&self, orbits: &[Known]) -> u64 {
+        match self.project.fractal.precision {
+            Precision::F32 => self.draw_known::<f32>(orbits),
+            Precision::F64 => self.draw_known::<f64>(orbits),
+            Precision::Fixed128 => self.draw_known::<Fixed<2>>(orbits),
+            Precision::Fixed256 => self.draw_known::<Fixed<4>>(orbits),
+            Precision::Fixed512 => self.draw_known::<Fixed<8>>(orbits),
+        }
+    }
+
+    fn draw_known<T: Real>(&self, orbits: &[Known]) -> u64 {
+        let one = |k: &Known| {
+            let c = k.c.map(T::from_f64);
+            let mut checkpoints = vec![c];
+            let mut z = c;
+            for n in 1..k.escape.saturating_sub(1) {
+                if k.escape <= CHECKPOINT_EVERY {
+                    break;
+                }
+                z = step(z, c);
+                if n % CHECKPOINT_EVERY == 0 {
+                    checkpoints.push(z);
+                }
+            }
+            self.draw_orbit(k.beam, k.sample, c, k.escape, &checkpoints)
         };
+        orbits.par_iter().with_min_len(16).map(one).sum()
+    }
+
+    /// Empties the canvases.
+    pub fn clear(&mut self) {
+        self.films.iter().for_each(|f| f.canvas.clear());
+        self.ranges.clear();
     }
 
     /// Debug: sends hand-made 4D points through everything after the kernel, as

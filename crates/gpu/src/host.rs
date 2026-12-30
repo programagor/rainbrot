@@ -8,7 +8,7 @@ use rainbrot_core::canvas::Range;
 use rainbrot_core::emulsion::Emulsion;
 use rainbrot_core::kernel::{step, Fate, Orbit, CHECKPOINT_EVERY};
 use rainbrot_core::project::Project;
-use rainbrot_core::render::Stats;
+use rainbrot_core::render::{Known, Stats};
 use rainbrot_core::rng::{photon_key, PhotonRng};
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -98,19 +98,27 @@ impl Host {
         t: &Tracked<T>,
         fate: Fate,
         stats: &mut Stats,
-        mut draw: impl FnMut(Stretch<T>),
+        draw: impl FnMut(Stretch<T>),
     ) {
         let escape = match fate {
             Fate::Escaped(n) => n,
             Fate::Repeats => return stats.repeats += 1,
             Fate::Capped => return stats.capped += 1,
         };
-        stats.escaped += 1;
-        stats.by_decade[escape.ilog10() as usize] += 1;
-        let points = escape.saturating_sub(2);
-        stats.points += points;
+        stats.count_escape(escape);
+        self.stretches(beam, t, escape, draw);
+    }
+
+    /// The stretches of an escaping orbit.
+    fn stretches<T: GpuReal>(
+        &self,
+        beam: u32,
+        t: &Tracked<T>,
+        escape: u64,
+        mut draw: impl FnMut(Stretch<T>),
+    ) {
         let energy = self.emulsion.energy(escape);
-        if points == 0 || energy.rgb == [0.0; 3] || self.project.photons.secondary_gain == 0.0 {
+        if escape <= 2 || energy.rgb == [0.0; 3] || self.project.photons.secondary_gain == 0.0 {
             return;
         }
         // What the shader charges for a point, if every photon lands
@@ -284,6 +292,25 @@ impl<T> Shared<T> {
 }
 
 impl<T: GpuReal> Shared<T> {
+    /// Nothing to search, only these orbits to draw.
+    pub fn for_known(host: &Host, orbits: &[Known], slots: usize) -> Self {
+        let new = Self::new(Range { beam: 0, start: 0, count: 0 }, slots, false);
+        let mut stretches = VecDeque::new();
+        for k in orbits {
+            let c = k.c.map(T::from_f64);
+            let t = Tracked {
+                sample: k.sample,
+                orbit: Orbit::new(c),
+                checkpoints: vec![c],
+                spacing: 1,
+                seen: 1,
+            };
+            host.stretches(k.beam, &t, k.escape, |s| stretches.push_back(s));
+        }
+        new.lock().stretches = stretches;
+        new
+    }
+
     /// Takes in orbits that the GPU decided.
     pub fn decided(&self, host: &Host, orbits: Vec<(Tracked<T>, Fate)>) {
         let mut stats = Stats::default();

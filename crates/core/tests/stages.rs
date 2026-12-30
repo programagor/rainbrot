@@ -451,3 +451,36 @@ fn an_orbit_longer_than_a_checkpoint_draws_every_point_once() {
     assert!(stats.points > 2 * CHECKPOINT_EVERY);
     assert_eq!(out[1].counts.iter().sum::<u64>(), 3 * stats.points);
 }
+
+#[test]
+fn known_orbits_draw_the_same_canvas_as_a_search() {
+    use rainbrot_core::render::{find, Known};
+    let mut p = Project::from_toml(&std::fs::read_to_string("../../projects/bokeh.toml").unwrap()).unwrap();
+    p.fractal.max_iterations = 5000;
+    p.views.iter_mut().for_each(|v| (v.width, v.height) = (64, 64));
+    let range = Range { beam: 0, start: 3, count: 20_000 };
+    let mut whole = Renderer::new(p.clone()).unwrap();
+    let stats = whole.expose(range).unwrap();
+    let beams: Vec<_> = p.beams.iter().map(|b| Beam::new(&b.seed, b.shape.clone())).collect();
+    let (known, found) = find(&p, &beams, range);
+    assert_eq!(found, Stats { landed: 0, ..stats.clone() });
+    let mut again = Renderer::new(p.clone()).unwrap();
+    again.draw(&known[..100]);
+    again.clear();
+    assert_eq!(known.chunks(777).map(|k| again.draw(k)).sum::<u64>(), stats.landed);
+    for (a, b) in whole.exposures().iter().zip(again.exposures()) {
+        assert_eq!(a.counts, b.counts);
+    }
+    // An orbit that needs checkpoints
+    let c = [0.25 + 5e-12, 0.0, 0.0, 0.0];
+    p.fractal.max_iterations = 10_000_000;
+    p.beams[0].shape = BeamShape::Uniform { min: c, max: c };
+    let one = Range { beam: 0, start: 0, count: 1 };
+    let mut whole = Renderer::new(p.clone()).unwrap();
+    whole.expose(one).unwrap();
+    let (known, _): (Vec<Known>, _) = find(&p, &[Beam::new("x", p.beams[0].shape.clone())], one);
+    assert!(known[0].escape > 1 << 20);
+    let again = Renderer::new(p).unwrap();
+    again.draw(&known);
+    assert_eq!(whole.exposures()[0].counts, again.exposures()[0].counts);
+}

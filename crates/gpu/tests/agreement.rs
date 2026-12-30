@@ -185,3 +185,28 @@ fn long_orbits_shared_by_cpu_and_gpu_are_followed_exactly() {
         assert!(m < 1e-3, "{m}");
     }
 }
+
+#[test]
+fn known_orbits_redraw_the_same_canvas_after_a_camera_change() {
+    use rainbrot_core::{beam::Beam, render::find};
+    let lens = r#"lens = { focus = "flat", distance = 0, aperture = 0.1, ripple = 0.003 }"#;
+    let p = project("f64", 3000, lens, lens);
+    let range = Range { beam: 0, start: 0, count: 30_000 };
+    let Some(mut fresh) = gpu(&p, 1024) else { return };
+    let landed = fresh.expose(range, |_| ()).unwrap().landed;
+    let mut other = p.clone();
+    other.views[0].camera4.position = vec![1.0, 0.5];
+    other.emulsion[0].rgb = [2.0, 0.0, 0.0];
+    let mut g = gpu(&other, 1024).unwrap();
+    let beams = [Beam::new(&p.beams[0].seed, p.beams[0].shape.clone())];
+    let known = find(&p, &beams, range).0;
+    g.draw(&known).unwrap();
+    assert!(g.restage(p.clone()).unwrap());
+    let (a, b) = known.split_at(1000);
+    assert_eq!(g.draw(a).unwrap() + g.draw(b).unwrap(), landed);
+    for (x, y) in g.exposures().unwrap().iter().zip(fresh.exposures().unwrap()) {
+        assert_eq!(x.counts, y.counts);
+    }
+    other.views[0].width = 10;
+    assert!(!g.restage(other).unwrap());
+}
