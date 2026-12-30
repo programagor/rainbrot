@@ -352,6 +352,14 @@ fn bench(path: &Path, count: u64, gpu: &GpuChoice) -> Result<()> {
     let on_cpu = c.expose(range).map_err(|e| anyhow!(e))?;
     let cpu_time = begun.elapsed().as_secs_f64();
     println!("GPU {gpu_time:.2} s, CPU {cpu_time:.2} s, ratio {:.2}", cpu_time / gpu_time);
+    let mut other = gpu_time;
+    for (name, t) in [("orbits", g.orbit_timing), ("photons", g.photon_timing)] {
+        let secs = t.time.as_secs_f64();
+        other -= secs;
+        let full = t.busy as f64 / (t.rounds.max(1) * g.slots() as u64) as f64 * 100.0;
+        println!("GPU {name}: {secs:.2} s in {} rounds, slots {full:.0}% full", t.rounds);
+    }
+    println!("CPU work during the GPU run: {other:.2} s");
     let same = Stats { landed: 0, ..on_gpu.clone() } == Stats { landed: 0, ..on_cpu.clone() };
     println!("escape times {}", if same { "match exactly" } else { "DIFFER" });
     println!("photons landed: GPU {}, CPU {}", on_gpu.landed, on_cpu.landed);

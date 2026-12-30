@@ -171,6 +171,23 @@ struct Pass {
     limit: u32,
 }
 
+/// Where the time went in one pass, over all rounds so far.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassTiming {
+    pub time: Duration,
+    pub rounds: u64,
+    /// Slots in use, added up over the rounds.
+    pub busy: u64,
+}
+
+impl PassTiming {
+    fn add(&mut self, begun: Instant, busy: usize) {
+        self.time += begun.elapsed();
+        self.rounds += 1;
+        self.busy += busy as u64;
+    }
+}
+
 const ROUND: Duration = Duration::from_millis(60);
 
 pub struct GpuRenderer {
@@ -184,6 +201,9 @@ pub struct GpuRenderer {
     pub name: String,
     pub is_software: bool,
     slots: u32,
+    /// Time spent on orbits and on photons, including copies to and from the GPU.
+    pub orbit_timing: PassTiming,
+    pub photon_timing: PassTiming,
     classify: Pass,
     photons: Pass,
     canvas: wgpu::Buffer,
@@ -211,6 +231,10 @@ struct Piece<T> {
 }
 
 impl GpuRenderer {
+    pub fn slots(&self) -> u32 {
+        self.slots
+    }
+
     /// `device` picks a GPU by part of its name. Without it, a real GPU is
     /// preferred over a software one. `slots` is how many orbits run at once.
     pub fn new(project: Project, device: Option<&str>, slots: u32) -> Result<Self, String> {
@@ -344,6 +368,8 @@ impl GpuRenderer {
             device,
             queue,
             slots,
+            orbit_timing: PassTiming::default(),
+            photon_timing: PassTiming::default(),
             classify,
             photons,
             canvas,
@@ -427,8 +453,10 @@ impl GpuRenderer {
                     changed.push(i);
                 }
             }
-            let classifying = tracked.iter().any(|t| t.is_some());
+            let busy = tracked.iter().flatten().count();
+            let classifying = busy > 0;
             if classifying {
+                let begun = Instant::now();
                 let mut params = Vec::new();
                 params.extend_from_slice(bytemuck::bytes_of(&T::from_f64(bailout2)));
                 params.extend_from_slice(bytemuck::cast_slice(&[
@@ -440,6 +468,7 @@ impl GpuRenderer {
                 self.classify.round(
                     &self.device, &self.queue, &params, &changed, &mut orbit_slots,
                 )?;
+                self.orbit_timing.add(begun, busy);
                 for i in 0..count {
                     let Some(t) = &mut tracked[i] else { continue };
                     let slot = &mut orbit_slots[i];
@@ -487,8 +516,10 @@ impl GpuRenderer {
                     changed.push(i);
                 }
             }
-            let drawing_any = drawing.iter().any(|d| d.is_some());
+            let busy = drawing.iter().flatten().count();
+            let drawing_any = busy > 0;
             if drawing_any {
+                let begun = Instant::now();
                 let gain = split_gain(self.project.photons.secondary_gain);
                 let params = [
                     self.photons.amount,
@@ -500,6 +531,7 @@ impl GpuRenderer {
                     &self.device, &self.queue, bytemuck::cast_slice(&params), &changed,
                     &mut photon_slots,
                 )?;
+                self.photon_timing.add(begun, busy);
                 for i in 0..count {
                     let Some(escapes) = drawing[i] else { continue };
                     let slot = &mut photon_slots[i];
