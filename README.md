@@ -22,6 +22,7 @@ The `.rain` format differs from the 2D version's.
 | `render project.toml --beam 0 --start 1000000 --count 500000` | Renders one batch |
 | `merge a.rain b.rain -o sum.rain` | Adds batches, and refuses any sample counted twice |
 | `develop sum.rain -o sum.png --exposure 2` | Makes a PNG with another brightness |
+| `compare a.rain b.rain c.rain` | Measures how far each canvas is from the first |
 | `samples project.toml` | Prints c values as CSV |
 | `orbit project.toml 42` | Prints the orbit of sample 42 as CSV |
 
@@ -33,9 +34,9 @@ The `.rain` format differs from the 2D version's.
   of sample numbers, and splitting them differently gives identical canvases.
 - The last camera coordinate is the viewing axis. Turns are applied in order.
 
-Working so far: c beams, the 32 and 64-bit kernels, orthographic cameras, photon
-gains, the emulsion ramp and mergeable canvases. Not there yet: wide numbers,
-other projections, bokeh, the GPU, the explorer and the coordinator.
+Working so far: c beams, 32 and 64-bit floating-point kernels, 128, 256 and 512-bit
+fixed-point kernels, orthographic cameras, photon
+gains, the emulsion ramp and mergeable canvases. Not there yet: other projections, bokeh, the GPU, the explorer and the coordinator.
 
 ## The 2D version
 

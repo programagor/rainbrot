@@ -1,0 +1,45 @@
+# Float-width experiment. Each channel holds one band of escape times:
+# blue from 1,000, green from 10,000, red from 100,000.
+[fractal]
+max_iterations = 1000000
+bailout = 4.0
+precision = "f64"
+
+[[beam]]
+seed = "width experiment"
+samples = 2000000
+shape = "uniform"
+min = [-2.5, -2.0, -2.0, -2.0]
+max = [ 1.5,  2.0,  2.0,  2.0]
+
+[photons]
+seed = "width photons"
+secondary_gain = 1.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 999
+rgb = [0.0, 0.0, 0.0]
+[[emulsion]]
+escape_time = 1000
+rgb = [0.0, 0.0, 1.0]
+[[emulsion]]
+escape_time = 9999
+rgb = [0.0, 0.0, 1.0]
+[[emulsion]]
+escape_time = 10000
+rgb = [0.0, 1.0, 0.0]
+[[emulsion]]
+escape_time = 99999
+rgb = [0.0, 1.0, 0.0]
+[[emulsion]]
+escape_time = 100000
+rgb = [1.0, 0.0, 0.0]
+
+[[view]]
+name = "turned"
+width = 512
+height = 512
+span = 4.0
+camera4 = { position = [-0.5], turns = [{ plane = "rk", degrees = 35 }, { plane = "ij", degrees = 25 }] }
+camera3 = { turns = [{ plane = "xz", degrees = 30 }, { plane = "yz", degrees = 20 }] }
