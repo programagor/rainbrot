@@ -24,6 +24,9 @@ The `.rain` format differs from the 2D version's.
 | `render project.toml --beam 0 --start 1000000 --count 500000` | Renders one batch |
 | `render project.toml --gpu` | Renders on the GPU, through Vulkan |
 | `animate project.toml` | Renders keyframes to numbered pictures and a video |
+| `serve a.toml b.toml` | Hands out work to other computers and merges the results |
+| `work http://server:7878` | Renders for a coordinator (`--gpu` for the GPU) |
+| `submit http://server:7878 c.toml` | Gives a running coordinator another project |
 | `bench project.toml` | Times the GPU against the CPU and compares the results |
 | `merge a.rain b.rain -o sum.rain` | Adds batches, and refuses any sample counted twice |
 | `develop sum.rain -o sum.png --exposure 2` | Makes a PNG with another brightness |
@@ -53,8 +56,7 @@ The `.rain` format differs from the 2D version's.
 Working so far: c beams, 32 and 64-bit floating-point kernels, 128, 256 and 512-bit
 fixed-point kernels, all camera projections, both bokeh stages, photon gains, the
 emulsion ramp, mergeable canvases, and a GPU version of everything except the
-fixed-point kernels. Keyframes and
-the explorer work too. Not there yet: the coordinator.
+fixed-point kernels. Keyframes, the explorer and the coordinator work too.
 
 On the GPU version, the CPU's threads draw c and decide most orbits, while the GPU
 makes the photons and helps with long orbits. It gains most when each point makes
@@ -105,6 +107,38 @@ keys = [[0, 3.0], [2.5, 3.4], [6, 2.8]]   # seconds, value
 - Frames that are already done are kept, so a stopped render carries on. `--first`
   and `--last` render a part. Raw canvases take 24 bytes per pixel and frame.
 - `render --frame 40` renders one frame, with the same canvas as in the animation.
+
+## Several computers
+
+On the computer that collects the results:
+
+```
+cargo run --release -- serve projects/bokeh.toml projects/flat-to-4d.toml -o out --listen 0.0.0.0:7878
+```
+
+On each computer that renders, which can include the first one:
+
+```
+cargo run --release -- work http://192.168.1.5:7878 --gpu
+```
+
+Open the same address in a browser for progress and the newest pictures.
+
+- There is no password, and results are trusted. Without `--listen` only the same
+  computer can connect. Use `0.0.0.0` only on a network you trust. On NixOS, the port
+  also has to be in `networking.firewall.allowedTCPPorts`.
+- Each project becomes a folder in `out`, named after its file, with the same files
+  that `render` and `animate` write. Several projects are done in the order of their
+  names.
+- Workers and the server can be stopped at any time. Samples that a worker had not
+  sent go to someone else after a minute (`--timeout`). A restarted server carries on
+  with every unfinished job in its folder, and workers keep trying for 10 minutes.
+- Every sample is counted exactly once. With only CPU workers, or only GPU workers of
+  one kind, the canvases are identical to those of one computer. A mix can move a few
+  photons in 100,000 by a pixel.
+- To add samples to a finished job, raise `samples` in the project and submit it under
+  the same name. A project with other settings needs another name.
+- Workers must run the same version of rainbrot as the server.
 
 ## The 2D version
 

@@ -10,6 +10,9 @@ use rainbrot_core::render::{Renderer, Stats};
 use rainbrot_core::scene;
 use rainbrot_gpu::GpuRenderer;
 mod animate;
+mod protocol;
+mod server;
+mod worker;
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
@@ -89,6 +92,19 @@ enum Command {
         count: u64,
         #[command(flatten)]
         gpu: GpuChoice,
+    },
+    /// Coordinate a render: hand out work, and merge what comes back
+    Serve(server::Options),
+    /// Render for a coordinator
+    Work(worker::Options),
+    /// Give a running coordinator another project
+    Submit {
+        /// Such as http://192.168.1.5:7878
+        server: String,
+        project: PathBuf,
+        /// Name of the job. The default is the name of the file
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Add raw canvases of the same view together
     Merge {
@@ -180,7 +196,7 @@ impl GpuChoice {
     }
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 struct Look {
     /// Brightness multiplier
     #[arg(long, default_value_t = 1.0)]
@@ -403,6 +419,9 @@ fn main() -> Result<()> {
             look: &look,
             settle,
         }),
+        Command::Serve(options) => server::serve(options),
+        Command::Work(options) => worker::work(options),
+        Command::Submit { server, project, name } => worker::submit(&server, &project, name),
         Command::Bench { project, count, gpu } => bench(&project, count, &gpu),
         Command::Merge { inputs, output } => {
             let mut sum = read_canvas(&inputs[0])?;

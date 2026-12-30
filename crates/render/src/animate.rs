@@ -3,7 +3,7 @@
 use crate::{read_canvas, white_level, write_canvas, write_png_with, GpuChoice, Look};
 use anyhow::{anyhow, bail, Context, Result};
 use rainbrot_core::animation::Movie;
-use rainbrot_core::canvas::{Exposure, Range};
+use rainbrot_core::canvas::{Exposure, Header, Range};
 use rainbrot_core::project::Project;
 use rainbrot_core::render::Renderer;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Memory for the canvases of frames that are rendered together.
-const TOGETHER: usize = 1 << 29;
+pub const TOGETHER: usize = 1 << 29;
 
 pub struct Job<'a> {
     pub movie: Movie,
@@ -25,11 +25,11 @@ pub struct Job<'a> {
     pub settle: f64,
 }
 
-fn canvas_path(output: &Path, view: &str, frame: u32) -> PathBuf {
+pub fn canvas_path(output: &Path, view: &str, frame: u32) -> PathBuf {
     output.join(view).join(format!("{frame:05}.rain"))
 }
 
-fn ranges(p: &Project) -> Vec<Range> {
+pub fn ranges(p: &Project) -> Vec<Range> {
     (0..)
         .zip(&p.beams)
         .map(|(beam, b)| Range { beam, start: 0, count: b.samples })
@@ -39,33 +39,47 @@ fn ranges(p: &Project) -> Vec<Range> {
 
 /// Whether every canvas of a frame is there, from this very project.
 fn is_done(output: &Path, frame: u32, p: &Project) -> bool {
+    let id = p.id();
     p.views.iter().all(|v| {
-        read_canvas(&canvas_path(output, &v.name, frame))
-            .is_ok_and(|e| e.header.project == p.id() && e.header.ranges == ranges(p))
+        read_header(&canvas_path(output, &v.name, frame))
+            .is_some_and(|h| h.project == id && h.ranges == ranges(p))
     })
 }
 
+/// The header of a canvas file, if the file is there and has the right length.
+pub fn read_header(path: &Path) -> Option<Header> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let header = Header::read(&mut file).ok()?;
+    let at = std::io::Seek::stream_position(&mut file).ok()?;
+    (at + header.body_size() == size).then_some(header)
+}
+
 /// Everything about a project apart from its views, and its sample counts.
-fn orbits_of(p: &Project) -> (String, Vec<Range>) {
+pub fn orbits_of(p: &Project) -> (String, Vec<Range>) {
     (Project { views: vec![], ..p.clone() }.id(), ranges(p))
 }
 
-/// Renders frames that differ only in their views. They share their orbits, and
-/// each gets the canvases it would have got alone.
-fn expose(group: &[(u32, Project)], gpu: Option<&GpuChoice>) -> Result<Vec<Exposure>> {
+/// Renders samples of frames that differ only in their views. They share their
+/// orbits, and each gets the canvases it would have got alone.
+pub fn expose(
+    group: &[(u32, Project)],
+    ranges: &[Range],
+    gpu: Option<&GpuChoice>,
+) -> Result<Vec<Exposure>> {
     let mut all = group[0].1.clone();
     all.views = group.iter().flat_map(|(_, p)| p.views.clone()).collect();
     let mut exposures = match gpu {
         Some(gpu) => {
             let mut g = gpu.open(all.clone())?;
-            for r in ranges(&all) {
+            for &r in ranges {
                 g.expose(r, |_| ()).map_err(|e| anyhow!(e))?;
             }
             g.exposures().map_err(|e| anyhow!(e))?
         }
         None => {
             let mut c = Renderer::new(all.clone()).map_err(|e| anyhow!(e))?;
-            for r in ranges(&all) {
+            for &r in ranges {
                 c.expose(r).map_err(|e| anyhow!(e))?;
             }
             c.exposures()
@@ -141,11 +155,10 @@ pub fn animate(job: Job) -> Result<()> {
     let mut done = 0;
     while !todo.is_empty() {
         let orbits = orbits_of(&todo[0].1);
-        let size: usize = todo[0].1.views.iter().map(|v| v.width as usize * v.height as usize * 24).sum();
-        let most = (TOGETHER / size).max(1);
+        let most = (TOGETHER / canvas_size(&todo[0].1)).max(1);
         let count = todo.iter().take(most).take_while(|(_, p)| orbits_of(p) == orbits).count();
         let group: Vec<_> = todo.drain(..count).collect();
-        let mut exposures = expose(&group, job.gpu)?.into_iter();
+        let mut exposures = expose(&group, &orbits.1, job.gpu)?.into_iter();
         for (n, p) in &group {
             for v in &p.views {
                 let e = exposures.next().expect("one canvas for each view");
@@ -160,18 +173,34 @@ pub fn animate(job: Job) -> Result<()> {
         }
     }
 
-    for view in &views {
+    develop_all(output, &views, &numbers, movie.fps / job.every as f64, job.look, job.settle)
+}
+
+/// Bytes of a project's canvases.
+pub fn canvas_size(p: &Project) -> usize {
+    p.views.iter().map(|v| v.width as usize * v.height as usize * 24).sum()
+}
+
+/// Makes pictures and a video from finished frames.
+pub fn develop_all(
+    output: &Path,
+    views: &[String],
+    numbers: &[u32],
+    fps: f64,
+    look: &Look,
+    seconds: f64,
+) -> Result<()> {
+    for view in views {
         let levels = numbers
             .iter()
-            .map(|n| Ok(white_level(&read_canvas(&canvas_path(output, view, *n))?, job.look)))
+            .map(|n| Ok(white_level(&read_canvas(&canvas_path(output, view, *n))?, look)))
             .collect::<Result<Vec<_>>>()?;
-        let fps = movie.fps / job.every as f64;
-        let levels = settle(&levels, 0.5 * job.settle * fps);
+        let levels = settle(&levels, 0.5 * seconds * fps);
         let mut pictures = Vec::new();
         for (n, white) in numbers.iter().zip(levels) {
             let e = read_canvas(&canvas_path(output, view, *n))?;
             let png = output.join(view).join(format!("{n:05}.png"));
-            write_png_with(&png, &e, white, job.look)?;
+            write_png_with(&png, &e, white, look)?;
             pictures.push(png);
         }
         video(&output.join(format!("{view}.mp4")), fps, &pictures)?;
@@ -240,7 +269,7 @@ mod tests {
         let frames: Vec<_> = [90, 120].map(|n| (n, movie.frame(n).unwrap())).into();
         assert_eq!(orbits_of(&frames[0].1), orbits_of(&frames[1].1));
         assert_ne!(orbits_of(&frames[0].1), orbits_of(&movie.frame(60).unwrap()));
-        let together = expose(&frames, None).unwrap();
+        let together = expose(&frames, &ranges(&frames[0].1), None).unwrap();
         for ((_, p), e) in frames.iter().zip(&together) {
             let mut alone = Renderer::new(p.clone()).unwrap();
             alone.expose(Range { beam: 0, start: 0, count: 20_000 }).unwrap();

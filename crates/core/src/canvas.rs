@@ -86,6 +86,28 @@ pub fn join_ranges(mut ranges: Vec<Range>) -> Result<Vec<Range>, String> {
     Ok(out)
 }
 
+/// The parts of `wanted` that are not in `taken`. Both must be sorted and must not
+/// overlap within themselves, as `join_ranges` returns them.
+pub fn gaps(wanted: &[Range], taken: &[Range]) -> Vec<Range> {
+    let mut out = Vec::new();
+    for w in wanted {
+        let (mut at, end) = (w.start, w.start + w.count);
+        for t in taken.iter().filter(|t| t.beam == w.beam) {
+            let (from, to) = (t.start.max(at), (t.start + t.count).min(end));
+            if from < to {
+                if at < from {
+                    out.push(Range { beam: w.beam, start: at, count: from - at });
+                }
+                at = to;
+            }
+        }
+        if at < end {
+            out.push(Range { beam: w.beam, start: at, count: end - at });
+        }
+    }
+    out
+}
+
 impl Exposure {
     pub fn merge(&mut self, other: &Exposure) -> Result<(), String> {
         let (a, b) = (&self.header, &other.header);
@@ -114,6 +136,37 @@ impl Exposure {
         w.flush()
     }
 
+    /// Reads a file that holds one canvas.
+    pub fn read(mut r: impl Read) -> io::Result<Self> {
+        let e = Self::read_next(&mut r)?;
+        match r.read(&mut [0])? {
+            0 => Ok(e),
+            _ => Err(bad("canvas file has the wrong size")),
+        }
+    }
+
+    /// Reads one canvas and leaves what follows it.
+    pub fn read_next(mut r: impl Read) -> io::Result<Self> {
+        let header = Header::read(&mut r)?;
+        let size = header.body_size();
+        let mut body = Vec::new();
+        r.take(size).read_to_end(&mut body)?;
+        if body.len() as u64 != size {
+            return Err(bad("canvas file has the wrong size"));
+        }
+        let counts =
+            body.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        Ok(Self { header, counts })
+    }
+}
+
+impl Header {
+    /// Bytes of counts that follow the header.
+    pub fn body_size(&self) -> u64 {
+        self.width as u64 * self.height as u64 * 24
+    }
+
+    /// Reads the start of a canvas, without its counts.
     pub fn read(mut r: impl Read) -> io::Result<Self> {
         let mut magic = [0; 8];
         r.read_exact(&mut magic)?;
@@ -128,14 +181,6 @@ impl Exposure {
         }
         let mut header = vec![0; len as usize];
         r.read_exact(&mut header)?;
-        let header: Header = serde_json::from_slice(&header)?;
-        let mut body = Vec::new();
-        r.read_to_end(&mut body)?;
-        if body.len() as u64 != header.width as u64 * header.height as u64 * 24 {
-            return Err(bad("canvas file has the wrong size"));
-        }
-        let counts =
-            body.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-        Ok(Self { header, counts })
+        Ok(serde_json::from_slice(&header)?)
     }
 }
