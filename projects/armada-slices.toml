@@ -1,0 +1,90 @@
+# One thin slice of c-space, parallel to the complex plane, moves through j. It first
+# touches the mast tips at j = -0.075, builds up the whole ship, passes the flat
+# 2D burning ship at j = 0, and moves on to j above 0, where the signs of c differ and
+# the ship comes apart. Then it comes back.
+# Best with: animate projects/armada-slices.toml --gpu --clip 0.3 --settle 2.5
+[fractal]
+max_iterations = 300
+bailout = 4.0
+precision = "f64"
+
+[photons]
+seed = "armada slices"
+secondary_gain = 1.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 6
+rgb = [0.0, 0.0, 0.0]
+wavelength = 0.4
+[[emulsion]]
+escape_time = 12
+rgb = [0.03, 0.1, 0.5]
+wavelength = 0.5
+[[emulsion]]
+escape_time = 30
+rgb = [0.3, 1.2, 1.0]
+wavelength = 0.7
+[[emulsion]]
+escape_time = 80
+rgb = [1.4, 1.0, 0.3]
+wavelength = 1.0
+[[emulsion]]
+escape_time = 250
+rgb = [1.6, 0.4, 0.05]
+wavelength = 1.5
+
+[[beam]]
+seed = "armada slice"
+samples = 12000000
+shape = "gaussian"
+mu = [-1.755, -0.03, -0.08, 0.0]
+sigma = [0.03, 0.022, 0.0004, 0.0]
+
+[[view]]
+name = "main"
+width = 1280
+height = 720
+span = 0.36
+
+[view.camera4]
+position = [1.325, 0.085, 0.06, 0.0]
+turns = [{ plane = "rk", degrees = 180 }, { plane = "rj", degrees = 25 }]
+
+[view.camera3]
+position = [0.0, 0.0, -0.8]
+projection = "perspective"
+focal_length = 0.8
+
+[animation]
+seconds = 14
+fps = 24
+
+[[animation.track]]
+path = "beam.0.mu"
+keys = [
+  [0, [-1.755, -0.015, -0.08, 0.0]],
+  [5, [-1.755, -0.03, 0.0, 0.0]],
+  [6, [-1.755, -0.03, 0.0, 0.0]],
+  [8.5, [-1.755, -0.03, 0.004, 0.0]],
+  [10.5, [-1.755, -0.03, 0.012, 0.0]],
+  [14, [-1.755, -0.03, 0.0, 0.0]],
+]
+
+[[animation.track]]
+path = "view.main.camera4.position"
+keys = [
+  [0, [1.325, 0.085, 0.12, 0.0]],
+  [5, [1.325, 0.085, 0.0, 0.0]],
+  [10.5, [1.325, 0.085, 0.04, 0.0]],
+  [14, [1.325, 0.085, 0.0, 0.0]],
+]
+
+[[animation.track]]
+path = "view.main.camera4.turns.1.degrees"
+keys = [
+  [0, 35.0],
+  [5, 0.0],
+  [10.5, -30.0],
+  [14, 0.0],
+]

@@ -1,0 +1,92 @@
+# Flies along the flat Armada with the lens open. The focus starts on the small ships
+# far down the line, pulls to the flagship as it comes up, and goes back again.
+# Best with: animate projects/armada-focus.toml --gpu --clip 0.3 --settle 2.5
+[fractal]
+max_iterations = 300
+bailout = 4.0
+precision = "f64"
+
+[photons]
+seed = "armada focus"
+secondary_gain = 2.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 6
+rgb = [0.0, 0.0, 0.0]
+wavelength = 0.4
+[[emulsion]]
+escape_time = 12
+rgb = [0.03, 0.1, 0.5]
+wavelength = 0.5
+[[emulsion]]
+escape_time = 30
+rgb = [0.3, 1.2, 1.0]
+wavelength = 0.7
+[[emulsion]]
+escape_time = 80
+rgb = [1.4, 1.0, 0.3]
+wavelength = 1.0
+[[emulsion]]
+escape_time = 250
+rgb = [1.6, 0.4, 0.05]
+wavelength = 1.5
+
+[[beam]]
+seed = "armada line"
+samples = 20000000
+shape = "gaussian"
+mu = [-1.69, -0.028, 0.0, 0.0]
+sigma = [0.06, 0.026, 0.0, 0.0]
+
+[[view]]
+name = "main"
+width = 1280
+height = 720
+span = 0.3
+
+[view.camera4]
+position = [1.02, 0.07, 0.0, 0.0]
+turns = [{ plane = "rk", degrees = 180 }, { plane = "rj", degrees = 62 }]
+
+[view.camera3]
+position = [0.0, 0.0, -0.45]
+projection = "perspective"
+focal_length = 0.45
+lens = { focus = "flat", distance = 0.4, aperture = 0.012, ripple = 0.0006 }
+
+[animation]
+seconds = 12
+fps = 24
+
+[[animation.track]]
+path = "view.main.camera4.position"
+keys = [
+  [0, [1.02, 0.07, 0.0, 0.0]],
+  [5, [1.2, 0.075, 0.0, 0.0]],
+  [8, [1.27, 0.085, 0.0, 0.0]],
+  [12, [1.22, 0.08, 0.0, 0.0]],
+]
+
+[[animation.track]]
+path = "view.main.camera4.turns.1.degrees"
+keys = [
+  [0, 62.0],
+  [5, 52.0],
+  [8, 30.0],
+  [12, -35.0],
+]
+
+# Distance from the camera to the ship in focus
+[[animation.track]]
+path = "view.main.camera3.lens.distance"
+log = true
+keys = [
+  [0, 0.38819],
+  [2.5, 0.46677],
+  [4.5, 0.34714],
+  [6, 0.37275],
+  [8, 0.4225],
+  [9.5, 0.43839],
+  [12, 0.37544],
+]

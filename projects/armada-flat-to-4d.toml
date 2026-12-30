@@ -1,0 +1,251 @@
+# Starts as the whole flat 2D burning ship, dives to the flagship of the Armada, then
+# opens into 4D. Three beams, each a flat slice through the r axis, start as one and the
+# same slice of the complex plane (mu_j = mu_k = 0, no width in j or k). From 8 s they
+# turn towards -j and -k. While all of c's imaginary parts stay at or below zero, every
+# slice holds an exact copy of the ship, so one ship becomes three.
+# The ship is seen where the orbits' second points land, near r = 1.33: that map barely
+# bends the slice, so the sky there is a picture of c coloured by escape time.
+# Best with: animate projects/armada-flat-to-4d.toml --gpu --clip 0.3 --settle 2.5
+[fractal]
+max_iterations = 300
+bailout = 4.0
+precision = "f64"
+
+[photons]
+seed = "armada opening"
+secondary_gain = 1.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 6
+rgb = [0.0, 0.0, 0.0]
+wavelength = 0.4
+[[emulsion]]
+escape_time = 12
+rgb = [0.03, 0.1, 0.5]
+wavelength = 0.5
+[[emulsion]]
+escape_time = 30
+rgb = [0.3, 1.2, 1.0]
+wavelength = 0.7
+[[emulsion]]
+escape_time = 80
+rgb = [1.4, 1.0, 0.3]
+wavelength = 1.0
+[[emulsion]]
+escape_time = 250
+rgb = [1.6, 0.4, 0.05]
+wavelength = 1.5
+
+# Stays in the complex plane
+[[beam]]
+seed = "armada 0"
+samples = 7000000
+shape = "gaussian"
+mu = [-0.6, -0.5, 0.0, 0.0]
+sigma = [0.8, 0.6, 0.0, 0.0]
+matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+
+# Turns 90 degrees, towards -j
+[[beam]]
+seed = "armada 1"
+samples = 7000000
+shape = "gaussian"
+mu = [-0.6, -0.5, 0.0, 0.0]
+sigma = [0.8, 0.6, 0.0, 0.0]
+matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+
+# Turns 90 degrees, towards -k
+[[beam]]
+seed = "armada 2"
+samples = 7000000
+shape = "gaussian"
+mu = [-0.6, -0.5, 0.0, 0.0]
+sigma = [0.8, 0.6, 0.0, 0.0]
+matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+
+[[view]]
+name = "main"
+width = 1280
+height = 720
+span = 4
+
+[view.camera4]
+position = [-0.3, 0.0, 0.0, 0.0]
+turns = [{ plane = "rk", degrees = 180 }, { plane = "jk", degrees = 40 }, { plane = "ij", degrees = 0 }, { plane = "rj", degrees = 0 }]
+lens = { focus = "flat", distance = 0.0, aperture = 0.0, ripple = 0.0 }
+
+[view.camera3]
+position = [0.0, 0.0, -0.8]
+projection = "perspective"
+focal_length = 0.8
+
+[animation]
+seconds = 21
+fps = 24
+
+[[animation.track]]
+path = "view.main.span"
+log = true
+keys = [
+  [0, 4.0],
+  [1, 4.0],
+  [6.5, 0.34],
+  [8, 0.34],
+  [12, 0.38],
+  [20, 0.36],
+]
+
+[[animation.track]]
+path = "view.main.camera4.position"
+keys = [
+  [1, [-0.3, 0.0, 0.0, 0.0]],
+  [2.8, [0.95, 0.05, 0.0, 0.0]],
+  [4.5, [1.27, 0.085, 0.0, 0.0]],
+  [6.5, [1.325, 0.085, 0.0, 0.0]],
+  [8, [1.325, 0.085, 0.0, 0.0]],
+  [12, [1.325, 0.01, 0.01, 0.01]],
+]
+
+[[animation.track]]
+path = "view.main.camera3.position"
+keys = [
+  [1, [0.0, 0.0, -9.4]],
+  [6.5, [0.0, 0.0, -0.8]],
+]
+
+[[animation.track]]
+path = "view.main.camera3.focal_length"
+keys = [
+  [1, 9.4],
+  [6.5, 0.8],
+]
+
+# Turning i towards j spreads the three ships. The turn of j towards k above has no
+# effect while everything is still flat
+[[animation.track]]
+path = "view.main.camera4.turns.2.degrees"
+keys = [
+  [8.5, 0.0],
+  [14, 45.0],
+  [20, 55.0],
+]
+
+[[animation.track]]
+path = "view.main.camera4.turns.3.degrees"
+keys = [
+  [9, 0.0],
+  [14, 35.0],
+  [20, -40.0],
+]
+
+# 4D focus: first on the ship that stayed in the complex plane, then on the other two,
+# then everything is sharp again
+[[animation.track]]
+path = "view.main.camera4.lens.aperture"
+keys = [
+  [13, 0.0],
+  [14.5, 0.15],
+  [18, 0.15],
+  [19.5, 0.0],
+]
+
+[[animation.track]]
+path = "view.main.camera4.lens.distance"
+keys = [
+  [15, 0.0],
+  [17, 0.07],
+]
+
+[[animation.track]]
+path = "beam.0.mu"
+keys = [
+  [0, [-0.6, -0.5, 0.0, 0.0]],
+  [2, [-1.0, -0.3, 0.0, 0.0]],
+  [4.5, [-1.72, -0.04, 0.0, 0.0]],
+  [6.5, [-1.755, -0.03, 0.0, 0.0]],
+  [8, [-1.755, -0.03, 0.0, 0.0]],
+]
+
+[[animation.track]]
+path = "beam.0.sigma"
+keys = [
+  [0, [0.8, 0.6, 0.0, 0.0]],
+  [2, [0.5, 0.35, 0.0, 0.0]],
+  [4.5, [0.06, 0.04, 0.0, 0.0]],
+  [6.5, [0.03, 0.022, 0.0, 0.0]],
+]
+
+[[animation.track]]
+path = "beam.1.matrix"
+keys = [
+  [8, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [8.833, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.99324, 0.0, 0.0], [0.0, 0.11609, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [9.667, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.91822, 0.0, 0.0], [0.0, 0.39608, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [10.5, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.70711, 0.0, 0.0], [0.0, 0.70711, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [11.333, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.39608, 0.0, 0.0], [0.0, 0.91822, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [12.167, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.11609, 0.0, 0.0], [0.0, 0.99324, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [13, [[1.0, 0.0, 0.0, 0.0], [0.0, 6.1232e-17, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+]
+
+[[animation.track]]
+path = "beam.1.mu"
+keys = [
+  [0, [-0.6, -0.5, 0.0, 0.0]],
+  [2, [-1.0, -0.3, 0.0, 0.0]],
+  [4.5, [-1.72, -0.04, 0.0, 0.0]],
+  [6.5, [-1.755, -0.03, 0.0, 0.0]],
+  [8, [-1.755, -0.03, 0.0, 0.0]],
+  [8.833, [-1.755, -0.029797, -0.0034828, 0.0]],
+  [9.667, [-1.755, -0.027546, -0.011882, 0.0]],
+  [10.5, [-1.755, -0.021213, -0.021213, 0.0]],
+  [11.333, [-1.755, -0.011882, -0.027546, 0.0]],
+  [12.167, [-1.755, -0.0034828, -0.029797, 0.0]],
+  [13, [-1.755, -1.837e-18, -0.03, 0.0]],
+]
+
+[[animation.track]]
+path = "beam.1.sigma"
+keys = [
+  [0, [0.8, 0.6, 0.0, 0.0]],
+  [2, [0.5, 0.35, 0.0, 0.0]],
+  [4.5, [0.06, 0.04, 0.0, 0.0]],
+  [6.5, [0.03, 0.022, 0.0, 0.0]],
+]
+
+[[animation.track]]
+path = "beam.2.matrix"
+keys = [
+  [8, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]],
+  [8.833, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.99324, 0.0, 0.0], [0.0, 7.1086e-18, 0.0, 0.0], [0.0, 0.11609, 0.0, 0.0]]],
+  [9.667, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.91822, 0.0, 0.0], [0.0, 2.4253e-17, 0.0, 0.0], [0.0, 0.39608, 0.0, 0.0]]],
+  [10.5, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.70711, 0.0, 0.0], [0.0, 4.3298e-17, 0.0, 0.0], [0.0, 0.70711, 0.0, 0.0]]],
+  [11.333, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.39608, 0.0, 0.0], [0.0, 5.6225e-17, 0.0, 0.0], [0.0, 0.91822, 0.0, 0.0]]],
+  [12.167, [[1.0, 0.0, 0.0, 0.0], [0.0, 0.11609, 0.0, 0.0], [0.0, 6.0818e-17, 0.0, 0.0], [0.0, 0.99324, 0.0, 0.0]]],
+  [13, [[1.0, 0.0, 0.0, 0.0], [0.0, 6.1232e-17, 0.0, 0.0], [0.0, 6.1232e-17, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]],
+]
+
+[[animation.track]]
+path = "beam.2.mu"
+keys = [
+  [0, [-0.6, -0.5, 0.0, 0.0]],
+  [2, [-1.0, -0.3, 0.0, 0.0]],
+  [4.5, [-1.72, -0.04, 0.0, 0.0]],
+  [6.5, [-1.755, -0.03, 0.0, 0.0]],
+  [8, [-1.755, -0.03, 0.0, 0.0]],
+  [8.833, [-1.755, -0.029797, -2.1326e-19, -0.0034828]],
+  [9.667, [-1.755, -0.027546, -7.2759e-19, -0.011882]],
+  [10.5, [-1.755, -0.021213, -1.2989e-18, -0.021213]],
+  [11.333, [-1.755, -0.011882, -1.6867e-18, -0.027546]],
+  [12.167, [-1.755, -0.0034828, -1.8245e-18, -0.029797]],
+  [13, [-1.755, -1.837e-18, -1.837e-18, -0.03]],
+]
+
+[[animation.track]]
+path = "beam.2.sigma"
+keys = [
+  [0, [0.8, 0.6, 0.0, 0.0]],
+  [2, [0.5, 0.35, 0.0, 0.0]],
+  [4.5, [0.06, 0.04, 0.0, 0.0]],
+  [6.5, [0.03, 0.022, 0.0, 0.0]],
+]
