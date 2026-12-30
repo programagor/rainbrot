@@ -45,6 +45,11 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Measure how much canvases differ from the first, at several block sizes
+    Compare {
+        #[arg(required = true, num_args = 2..)]
+        inputs: Vec<PathBuf>,
+    },
     /// Turn a raw canvas into a PNG
     Develop {
         input: PathBuf,
@@ -194,6 +199,43 @@ fn render(
     Ok(())
 }
 
+/// Relative difference per channel: the root of sum (a - b)^2 / sum a * b, after
+/// adding up cells in square blocks. Canvases of independent samples give the
+/// level that plain sampling noise reaches.
+fn compare(paths: &[PathBuf]) -> Result<()> {
+    let first = read_canvas(&paths[0])?;
+    let (w, h) = (first.header.width as usize, first.header.height as usize);
+    println!("canvas,block,red,green,blue");
+    for path in &paths[1..] {
+        let other = read_canvas(path)?;
+        if (other.header.width as usize, other.header.height as usize) != (w, h) {
+            bail!("{path:?} has a different size");
+        }
+        for block in [1usize, 8, 32] {
+            let across = w.div_ceil(block);
+            let binned = |counts: &[u64]| {
+                let mut out = vec![[0f64; 3]; across * h.div_ceil(block)];
+                for (i, px) in counts.chunks_exact(3).enumerate() {
+                    let cell = &mut out[i / w / block * across + i % w / block];
+                    (0..3).for_each(|ch| cell[ch] += px[ch] as f64);
+                }
+                out
+            };
+            let (a, b) = (binned(&first.counts), binned(&other.counts));
+            let d: [f64; 3] = std::array::from_fn(|ch| {
+                let (mut diff, mut size) = (0.0, 0.0);
+                for (x, y) in a.iter().zip(&b) {
+                    diff += (x[ch] - y[ch]).powi(2);
+                    size += x[ch] * y[ch];
+                }
+                (diff / size).sqrt()
+            });
+            println!("{},{block},{:.4},{:.4},{:.4}", path.display(), d[0], d[1], d[2]);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Render { project, output, beam, start, count, look } => {
@@ -206,6 +248,7 @@ fn main() -> Result<()> {
             }
             write_canvas(&output, &sum)
         }
+        Command::Compare { inputs } => compare(&inputs),
         Command::Develop { input, output, look } => {
             write_png(&output, &read_canvas(&input)?, &look)
         }

@@ -4,6 +4,7 @@ use crate::beam::Beam;
 use crate::camera::Camera;
 use crate::canvas::{Canvas, Exposure, Header, Range};
 use crate::emulsion::Emulsion;
+use crate::fixed::Fixed;
 use crate::kernel::{classify, replay, Fate, Quat, Real, CHECKPOINT_EVERY};
 use crate::project::{Precision, Project};
 use crate::rng::{key_from_seed, random_round, Draw, PhotonRng};
@@ -105,6 +106,9 @@ impl Renderer {
         Ok(match self.project.fractal.precision {
             Precision::F32 => self.run::<f32>(range),
             Precision::F64 => self.run::<f64>(range),
+            Precision::Fixed128 => self.run::<Fixed<2>>(range),
+            Precision::Fixed256 => self.run::<Fixed<4>>(range),
+            Precision::Fixed512 => self.run::<Fixed<8>>(range),
         })
     }
 

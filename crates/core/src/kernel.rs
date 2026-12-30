@@ -12,6 +12,15 @@ pub trait Real: Copy + PartialEq + Send + Sync {
     fn sub(self, o: Self) -> Self;
     fn mul(self, o: Self) -> Self;
     fn abs(self) -> Self;
+    #[inline(always)]
+    fn square(self) -> Self {
+        self.mul(self)
+    }
+    /// Good to about 1e-14 in absolute terms, for the bailout test.
+    #[inline(always)]
+    fn rough(self) -> f64 {
+        self.to_f64()
+    }
 }
 
 macro_rules! native_real {
@@ -43,7 +52,7 @@ pub fn step<T: Real>(z: Quat<T>, c: Quat<T>) -> Quat<T> {
     let [r, i, j, k] = [z[0].abs(), z[1].abs(), z[2].abs(), z[3].abs()];
     let r2 = r.add(r);
     [
-        r.mul(r).sub(i.mul(i)).sub(j.mul(j)).sub(k.mul(k)).add(c[0]),
+        r.square().sub(i.square()).sub(j.square()).sub(k.square()).add(c[0]),
         r2.mul(i).add(c[1]),
         r2.mul(j).add(c[2]),
         r2.mul(k).add(c[3]),
@@ -52,7 +61,7 @@ pub fn step<T: Real>(z: Quat<T>, c: Quat<T>) -> Quat<T> {
 
 #[inline(always)]
 pub fn norm2<T: Real>(z: Quat<T>) -> f64 {
-    let v = z.map(|x| x.to_f64());
+    let v = z.map(|x| x.rough());
     v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
 }
 

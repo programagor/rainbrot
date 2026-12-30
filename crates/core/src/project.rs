@@ -25,6 +25,12 @@ pub enum Precision {
     #[default]
     #[serde(rename = "f64")]
     F64,
+    #[serde(rename = "fixed128")]
+    Fixed128,
+    #[serde(rename = "fixed256")]
+    Fixed256,
+    #[serde(rename = "fixed512")]
+    Fixed512,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,6 +90,10 @@ impl Project {
         let f = &self.fractal;
         if !(f.bailout >= 2.0 && f.bailout.is_finite()) {
             return Err("bailout must be at least 2, or orbits could return after leaving".into());
+        }
+        let fixed = !matches!(f.precision, Precision::F32 | Precision::F64);
+        if fixed && f.bailout > 100.0 {
+            return Err("fixed-point kernels need a bailout of at most 100".into());
         }
         if f.max_iterations == 0 || f.max_iterations >= 1 << 56 {
             return Err("max_iterations is out of range".into());
