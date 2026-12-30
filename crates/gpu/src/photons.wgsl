@@ -1,5 +1,6 @@
 // Pass 2: replays pieces of escaping orbits and turns their points into photons.
-// A slot stops when its work budget is spent, and carries on in the next round.
+// Each invocation takes piece after piece from a queue until its work budget is
+// spent. What it was doing then waits in its slot for the next round.
 // Orbits use `real`; everything after them uses f32.
 
 struct Slot {
@@ -19,7 +20,8 @@ struct Slot {
     chance: array<u32, 3>,
     wavelength: f32,
     status: u32,
-    landed: u32,
+    // Whether the piece should end outside the bailout
+    escapes: u32,
     pad: u32,
 }
 
@@ -52,6 +54,21 @@ struct Params {
     views: u32,
     secondary_whole: u32,
     secondary_chance: u32,
+    // The queue holds pieces up to here, counted from the start and wrapped
+    tail: u32,
+    bailout2: f32,
+}
+
+struct Queue {
+    next: atomic<u32>,
+    landed_lo: atomic<u32>,
+    landed_hi: atomic<u32>,
+    // Slots with an unfinished piece
+    running: atomic<u32>,
+    // Work done, in thousandths of a budget
+    used: atomic<u32>,
+    // Pieces that did not end where pass 1 said
+    strayed: atomic<u32>,
 }
 
 @group(0) @binding(0) var<storage, read_write> slots: array<Slot>;
@@ -63,6 +80,9 @@ struct Params {
 @group(0) @binding(4) var<storage, read> row_starts: array<u32>;
 // Share of light within each distance, in units of 2^-32
 @group(0) @binding(5) var<storage, read> shares: array<u32>;
+// A ring; its length is a power of two
+@group(0) @binding(6) var<storage, read> pieces: array<Slot>;
+@group(0) @binding(7) var<storage, read_write> queue: Queue;
 
 const RUNNING = 0u;
 const DONE = 1u;
@@ -247,31 +267,41 @@ fn land(v: u32, place: vec2<f32>, channel: u32, photons: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let at = id.x;
-    if slots[at].status != RUNNING {
-        return;
-    }
-    let c = slots[at].c;
-    let key = vec2(slots[at].key[0], slots[at].key[1]);
-    let wavelength = slots[at].wavelength;
-    let whole = slots[at].whole;
-    let chance = slots[at].chance;
-    let end_lo = slots[at].end_lo;
-    let end_hi = slots[at].end_hi;
-    var z = slots[at].z;
-    var n_lo = slots[at].n_lo;
-    var n_hi = slots[at].n_hi;
-    var v = slots[at].view;
-    var s = slots[at].secondary;
-    var status = RUNNING;
+    var slot = slots[id.x];
+    var z = slot.z;
+    var n_lo = slot.n_lo;
+    var n_hi = slot.n_hi;
+    var v = slot.view;
+    var s = slot.secondary;
+    var status = slot.status;
     var landed = 0u;
     var work = 0u;
 
     while work < params.budget {
-        if n_lo == end_lo && n_hi == end_hi {
+        if status == RUNNING && n_lo == slot.end_lo && n_hi == slot.end_hi {
             status = DONE;
-            break;
+            let last = vec4(f32(z[0]), f32(z[1]), f32(z[2]), f32(z[3]));
+            let size = dot(last, last) / params.bailout2;
+            // f32 is rounded, so allow for that right at the edge
+            if !(size <= 1.0) != (slot.escapes == 1u) && !(abs(size - 1.0) <= 1e-5) {
+                atomicAdd(&queue.strayed, 1u);
+            }
         }
+        if status != RUNNING {
+            let at = atomicAdd(&queue.next, 1u);
+            if i32(params.tail - at) <= 0 {
+                break;
+            }
+            slot = pieces[at & (arrayLength(&pieces) - 1u)];
+            z = slot.z;
+            n_lo = slot.n_lo;
+            n_hi = slot.n_hi;
+            v = 0u;
+            s = 0u;
+            status = RUNNING;
+            work += 1u;
+        }
+        let key = vec2(slot.key[0], slot.key[1]);
         // Z_1 = c is not drawn
         let drawn = n_hi > 0u || n_lo >= 2u;
         var secondaries = 0u;
@@ -297,9 +327,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 length(p4.xyz), p4.w, true,
             );
             let sharp = p4.xyz * sight4.scale;
-            let ripple4 = views[v].camera4.ripple * wavelength;
+            let ripple4 = views[v].camera4.ripple * slot.wavelength;
             let lens3 = views[v].camera3.lens;
-            let ripple3 = views[v].camera3.ripple * wavelength;
+            let ripple3 = views[v].camera3.ripple * slot.wavelength;
             if !sight4.visible {
                 s = secondaries;
             }
@@ -333,7 +363,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 if sight3.visible && abs(image.x) <= half.x && abs(image.y) <= half.y {
                     let counts = philox(vec4(n_lo, n_hi | (TERTIARY_COUNT << 24u), s, 0u), key);
                     for (var channel = 0u; channel < 3u; channel++) {
-                        let photons = whole[channel] + u32(counts[channel] < chance[channel]);
+                        let photons = slot.whole[channel] + u32(counts[channel] < slot.chance[channel]);
                         if lens3 == 0u {
                             landed += land(v, image, channel, photons);
                             continue;
@@ -364,17 +394,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         v = 0u;
         s = 0u;
         work += 1u;
-        z = advance(z, c);
+        z = advance(z, slot.c);
         n_lo += 1u;
         if n_lo == 0u {
             n_hi += 1u;
         }
     }
-    slots[at].z = z;
-    slots[at].n_lo = n_lo;
-    slots[at].n_hi = n_hi;
-    slots[at].view = v;
-    slots[at].secondary = s;
-    slots[at].status = status;
-    slots[at].landed = landed;
+    slot.z = z;
+    slot.n_lo = n_lo;
+    slot.n_hi = n_hi;
+    slot.view = v;
+    slot.secondary = s;
+    slot.status = status;
+    slots[id.x] = slot;
+    if status == RUNNING {
+        atomicAdd(&queue.running, 1u);
+    }
+    atomicAdd(&queue.used, u32(f32(work) / f32(params.budget) * 1000.0));
+    let before = atomicAdd(&queue.landed_lo, landed);
+    if before + landed < before {
+        atomicAdd(&queue.landed_hi, 1u);
+    }
 }

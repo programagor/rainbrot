@@ -157,3 +157,31 @@ fn split_batches_match_one_batch_on_the_gpu() {
     let Some(whole) = render(&[(0, 30_000)], 4096) else { return };
     assert_eq!(whole, render(&[(20_001, 9_999), (0, 1), (1, 20_000)], 64).unwrap());
 }
+
+/// Orbits that each pass a checkpoint. The GPU takes some, and gives the last ones
+/// back half done.
+#[test]
+fn long_orbits_shared_by_cpu_and_gpu_are_followed_exactly() {
+    // They close in on 0.5. The camera is moved so that this is not the edge of a
+    // pixel, where 32-bit rounding would decide the cell.
+    let mut p = project("f64", 10_000_000, "position = [0.013, 0.017]", "");
+    p.beams[0].shape = rainbrot_core::beam::BeamShape::Uniform {
+        min: [0.25 + 4e-12, 0.0, 0.0, 0.0],
+        max: [0.25 + 8e-12, 0.0, 0.0, 0.0],
+    };
+    p.photons.secondary_gain = 0.01;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    let range = Range { beam: 0, start: 0, count: threads * 32 + 40 };
+    let Some(mut g) = gpu(&p, 64) else { return };
+    let stats = g.expose(range, |_| ()).unwrap();
+    eprintln!("{} rounds of orbits on the GPU", g.orbit_timing.rounds);
+    assert!(g.orbit_timing.rounds > 0);
+    let mut c = Renderer::new(p).unwrap();
+    let on_cpu = c.expose(range).unwrap();
+    assert!(on_cpu.points > (1 << 20) * range.count);
+    assert_eq!(Stats { landed: 0, ..stats }, Stats { landed: 0, ..on_cpu });
+    for (a, b) in g.exposures().unwrap().iter().zip(&c.exposures()) {
+        let m = moved(a, b);
+        assert!(m < 1e-3, "{m}");
+    }
+}

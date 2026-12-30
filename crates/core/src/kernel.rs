@@ -80,6 +80,59 @@ pub enum Fate {
     Capped,
 }
 
+/// An orbit part way through pass 1. It can be put down and picked up again.
+#[derive(Clone, Copy, Debug)]
+pub struct Orbit<T> {
+    pub c: Quat<T>,
+    /// Z_n
+    pub z: Quat<T>,
+    /// Brent's cycle search compares with this value, re-saved at powers of two.
+    pub saved: Quat<T>,
+    pub n: u64,
+}
+
+impl<T: Real> Orbit<T> {
+    pub fn new(c: Quat<T>) -> Self {
+        Self { c, z: c, saved: c, n: 1 }
+    }
+
+    /// Takes at most `steps` steps. Returns nothing if the orbit is still
+    /// undecided. `checkpoint` hears Z_(1 + m * CHECKPOINT_EVERY) for m > 0.
+    #[inline(always)]
+    pub fn run(
+        &mut self,
+        bailout2: f64,
+        cap: u64,
+        steps: u64,
+        mut checkpoint: impl FnMut(Quat<T>),
+    ) -> Option<Fate> {
+        let Self { c, mut z, mut saved, mut n } = *self;
+        let stop = n.saturating_add(steps).min(cap);
+        let fate = loop {
+            // Written so that a NaN counts as escaped
+            if !(norm2(z) <= bailout2) {
+                break Some(Fate::Escaped(n));
+            }
+            if n >= stop {
+                break (n >= cap).then_some(Fate::Capped);
+            }
+            z = step(z, c);
+            n += 1;
+            if z == saved {
+                break Some(Fate::Repeats);
+            }
+            if n & (n - 1) == 0 {
+                saved = z;
+            }
+            if (n - 1) % CHECKPOINT_EVERY == 0 {
+                checkpoint(z);
+            }
+        };
+        *self = Self { c, z, saved, n };
+        fate
+    }
+}
+
 /// Pass 1: decides an orbit's fate. `checkpoints[m]` receives Z_(1 + m * CHECKPOINT_EVERY).
 pub fn classify<T: Real>(
     c: Quat<T>,
@@ -89,32 +142,9 @@ pub fn classify<T: Real>(
 ) -> Fate {
     checkpoints.clear();
     checkpoints.push(c);
-    let mut z = c;
-    // Brent's cycle search: compare with a saved value, re-saved at powers of two.
-    let mut saved = z;
-    let mut next_save = 2u64;
-    let mut n = 1u64;
-    loop {
-        // Written so that a NaN counts as escaped
-        if !(norm2(z) <= bailout2) {
-            return Fate::Escaped(n);
-        }
-        if n >= cap {
-            return Fate::Capped;
-        }
-        z = step(z, c);
-        n += 1;
-        if z == saved {
-            return Fate::Repeats;
-        }
-        if n == next_save {
-            saved = z;
-            next_save *= 2;
-        }
-        if (n - 1) % CHECKPOINT_EVERY == 0 {
-            checkpoints.push(z);
-        }
-    }
+    Orbit::new(c)
+        .run(bailout2, cap, u64::MAX, |z| checkpoints.push(z))
+        .expect("without a step limit, an orbit is always decided")
 }
 
 /// Pass 2: calls `f(n, Z_n)` for n in `from..to`, given Z_from.

@@ -18,6 +18,7 @@ pub enum BeamShape {
     Uniform { min: [f64; 4], max: [f64; 4] },
 }
 
+#[derive(Clone)]
 pub struct Beam {
     key: [u32; 8],
     shape: BeamShape,

@@ -1040,7 +1040,6 @@ dependencies = [
  "naga",
  "pollster",
  "rainbrot-core",
- "rayon",
  "wgpu",
 ]
 

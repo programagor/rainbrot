@@ -8,30 +8,21 @@
 //! that finished. No GPU job runs long enough to trip the driver's timeout, and
 //! an orbit can be as long as the project allows.
 
+mod host;
 mod shader;
 
 use bytemuck::{Pod, Zeroable};
-use rainbrot_core::beam::Beam;
 use rainbrot_core::camera::{Camera, CameraDef, Focus, Projection};
 use rainbrot_core::canvas::{join_ranges, Exposure, Header, Range};
-use rainbrot_core::emulsion::{Emulsion, Energy};
-use rainbrot_core::kernel::{classify, Fate, Real, CHECKPOINT_EVERY};
+use rainbrot_core::kernel::{Fate, Orbit, Real, CHECKPOINT_EVERY};
 use rainbrot_core::lens::Pattern;
 use rainbrot_core::project::{Precision, Project};
 use rainbrot_core::render::Stats;
-use rainbrot_core::rng::{photon_key, PhotonRng};
-use rayon::prelude::*;
-use std::collections::VecDeque;
+use host::{Host, Shared, Tracked};
 use std::time::{Duration, Instant};
 
-/// Orbits shorter than this are decided on the CPU. Nearly all are, and they are
-/// not worth a trip to the GPU.
-const SHORT: u64 = 256;
-/// Samples the CPU looks at in one go.
-const CHUNK: u64 = 1 << 18;
-/// Checkpoints kept for one orbit. Longer orbits keep every second one, then
-/// every fourth, and so on.
-const MAX_CHECKPOINTS: usize = 64;
+/// Pieces the GPU can hold. A power of two.
+const QUEUE: u32 = 1 << 16;
 /// Most tertiary photons per secondary, in one channel. A secondary is never
 /// split between rounds, so this bounds how far a round can overrun.
 const MAX_TERTIARY: f64 = 20_000.0;
@@ -79,8 +70,19 @@ struct PhotonSlot<T> {
     chance: [u32; 3],
     wavelength: f32,
     status: u32,
-    landed: u32,
+    escapes: u32,
     pad: u32,
+}
+
+/// What a photon round reports. Matches `Queue` in the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QueueData {
+    next: u32,
+    landed: [u32; 2],
+    running: u32,
+    used: u32,
+    strayed: u32,
 }
 
 // Safety: both hold only numbers, and their sizes leave no padding: 4 words after
@@ -165,6 +167,8 @@ struct Pass {
     group: wgpu::BindGroup,
     slots: wgpu::Buffer,
     params: wgpu::Buffer,
+    /// What the host reads after a round, if not the slots.
+    result: Option<wgpu::Buffer>,
     readback: wgpu::Buffer,
     /// Steps or photon work per slot per round, tuned to take about `ROUND`.
     amount: u32,
@@ -176,65 +180,42 @@ struct Pass {
 pub struct PassTiming {
     pub time: Duration,
     pub rounds: u64,
-    /// Slots in use, added up over the rounds.
-    pub busy: u64,
+    /// Share of the slots that had work, added up over the rounds.
+    pub used: f64,
 }
 
 impl PassTiming {
-    fn add(&mut self, begun: Instant, busy: usize) {
+    fn add(&mut self, begun: Instant, used: f64) {
         self.time += begun.elapsed();
         self.rounds += 1;
-        self.busy += busy as u64;
+        self.used += used;
     }
 }
 
 const ROUND: Duration = Duration::from_millis(60);
 
 pub struct GpuRenderer {
-    project: Project,
-    beams: Vec<Beam>,
-    emulsion: Emulsion,
-    photon_key: [u32; 8],
+    host: Host,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Name of the device, and whether it is a CPU pretending to be a GPU.
     pub name: String,
     pub is_software: bool,
     slots: u32,
+    /// Whether the GPU helps the CPU with long orbits when it has no photons to
+    /// make. This affects speed only.
+    pub gpu_orbits: bool,
     /// Time spent on orbits and on photons, including copies to and from the GPU.
     pub orbit_timing: PassTiming,
     pub photon_timing: PassTiming,
     classify: Pass,
     photons: Pass,
+    pieces: wgpu::Buffer,
     canvas: wgpu::Buffer,
     ranges: Vec<Range>,
 }
 
-/// An orbit that is being classified.
-struct Tracked<T> {
-    sample: u64,
-    checkpoints: Vec<[T; 4]>,
-    /// One checkpoint is kept for every `spacing` that pass by.
-    spacing: u64,
-    seen: u64,
-}
-
-/// A piece of an escaping orbit that waits to be drawn.
-struct Piece<T> {
-    c: [T; 4],
-    z: [T; 4],
-    from: u64,
-    to: u64,
-    escapes: bool,
-    key: [u32; 2],
-    energy: Energy,
-}
-
 impl GpuRenderer {
-    pub fn slots(&self) -> u32 {
-        self.slots
-    }
-
     /// `device` picks a GPU by part of its name. Without it, a real GPU is
     /// preferred over a software one. `slots` is how many orbits run at once.
     pub fn new(project: Project, device: Option<&str>, slots: u32) -> Result<Self, String> {
@@ -314,7 +295,7 @@ impl GpuRenderer {
         if cells * 8 > most {
             return Err(format!(
                 "the canvases need {} MB, and {} allows {} MB",
-                cells * 8 >> 20,
+                (cells * 8) >> 20,
                 info.name,
                 most >> 20
             ));
@@ -345,36 +326,59 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
         let real = if double { 8 } else { 4 };
-        let pass = |label, source, slot_size: u64, extra: &[&wgpu::Buffer], amount, limit| {
-            Pass::new(&device, label, &shader::compile(source, double)?, slot_size, slots, extra)
+        let buffer = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let photon_slot = 8 * real + 72;
+        let pieces =
+            buffer("pieces", photon_slot * QUEUE as u64, U::STORAGE | U::COPY_DST);
+        let state = buffer(
+            "queue",
+            size_of::<QueueData>() as u64,
+            U::STORAGE | U::COPY_SRC | U::COPY_DST,
+        );
+        let pass = |label,
+                    source,
+                    slot_size: u64,
+                    extra: &[&wgpu::Buffer],
+                    result: Option<wgpu::Buffer>,
+                    amount,
+                    limit| {
+            let code = shader::compile(source, double)?;
+            Pass::new(&device, label, &code, slot_size, slots, extra, result)
                 .map(|p| Pass { amount, limit, ..p })
         };
         let classify =
-            pass("classify", include_str!("classify.wgsl"), 16 * real + 16, &[], 1024, 1 << 20)?;
+            pass("classify", include_str!("classify.wgsl"), 16 * real + 16, &[], None, 1024, 1 << 20)?;
         let photons = pass(
             "photons",
             include_str!("photons.wgsl"),
-            8 * real + 72,
-            &[&views, &canvas, &starts, &shares],
-            512,
-            1 << 24,
+            photon_slot,
+            &[&views, &canvas, &starts, &shares, &pieces, &state],
+            Some(state.clone()),
+            2048,
+            1 << 20,
         )?;
         Ok(Self {
-            beams: project.beams.iter().map(|b| Beam::new(&b.seed, b.shape.clone())).collect(),
-            emulsion: Emulsion::new(&project.emulsion)?,
-            photon_key: photon_key(&project.photons.seed),
+            host: Host::new(project)?,
             name: info.name,
             is_software: info.device_type == wgpu::DeviceType::Cpu,
             device,
             queue,
             slots,
+            gpu_orbits: true,
             orbit_timing: PassTiming::default(),
             photon_timing: PassTiming::default(),
             classify,
             photons,
+            pieces,
             canvas,
             ranges: vec![],
-            project,
         })
     }
 
@@ -382,11 +386,11 @@ impl GpuRenderer {
     /// samples have been started. Large ranges are more efficient, because the
     /// last few long orbits of a range leave most of the GPU idle.
     pub fn expose(&mut self, range: Range, progress: impl FnMut(u64)) -> Result<Stats, String> {
-        if range.beam as usize >= self.beams.len() {
+        if range.beam as usize >= self.host.beams.len() {
             return Err(format!("there is no beam {}", range.beam));
         }
         let ranges = join_ranges([self.ranges.clone(), vec![range]].concat())?;
-        let stats = match self.project.fractal.precision {
+        let stats = match self.host.project.fractal.precision {
             Precision::F32 => self.run::<f32>(range, progress),
             _ => self.run::<f64>(range, progress),
         }?;
@@ -399,229 +403,221 @@ impl GpuRenderer {
         range: Range,
         mut progress: impl FnMut(u64),
     ) -> Result<Stats, String> {
-        let f = self.project.fractal.clone();
-        let bailout2 = f.bailout * f.bailout;
-        let mut stats = Stats::default();
-        let mut next = range.start;
-        let end = range.start + range.count;
-        let mut long: VecDeque<(u64, [T; 4])> = VecDeque::new();
-        let mut pieces: VecDeque<Piece<T>> = VecDeque::new();
-        let count = self.slots as usize;
+        let shared = Shared::<T>::new(range, self.slots as usize, self.gpu_orbits);
+        let host = self.host.clone();
+        std::thread::scope(|scope| {
+            for _ in 0..shared.workers {
+                scope.spawn(|| shared.work(&host));
+            }
+            // Lets the workers go however this ends
+            let _stop = shared.stop_on_drop();
+            self.feed(&host, &shared, &mut progress)
+        })
+    }
 
+    /// Keeps the GPU busy with what the workers prepare. Photons come first,
+    /// since only the GPU makes them.
+    fn feed<T: GpuReal>(
+        &mut self,
+        host: &Host,
+        shared: &Shared<T>,
+        progress: &mut impl FnMut(u64),
+    ) -> Result<Stats, String> {
+        let f = &host.project.fractal;
+        let count = self.slots as usize;
         let mut tracked: Vec<Option<Tracked<T>>> = (0..count).map(|_| None).collect();
         let mut orbit_slots = vec![ClassifySlot::<T>::zeroed(); count];
         orbit_slots.iter_mut().for_each(|s| s.status = EMPTY);
-        // Per slot: whether the piece should end outside the bailout
-        let mut drawing: Vec<Option<bool>> = vec![None; count];
-        let mut photon_slots = vec![PhotonSlot::<T>::zeroed(); count];
-        photon_slots.iter_mut().for_each(|s| s.status = EMPTY);
         self.queue.write_buffer(&self.classify.slots, 0, bytemuck::cast_slice(&orbit_slots));
-        self.queue.write_buffer(&self.photons.slots, 0, bytemuck::cast_slice(&photon_slots));
+        let mut empty = vec![PhotonSlot::<T>::zeroed(); count];
+        empty.iter_mut().for_each(|s| s.status = EMPTY);
+        self.queue.write_buffer(&self.photons.slots, 0, bytemuck::cast_slice(&empty));
+        drop(empty);
 
+        // The ring of pieces: `next` is the first one not started, `tail` the end
+        let (mut next, mut tail, mut running) = (0u32, 0u32, 0u32);
+        let mut landed = 0;
+        let mut told = 0;
         loop {
-            // New samples, unless there is plenty to do
-            while next < end && long.len() < count && pieces.len() < 2 * count {
-                let to = (next + CHUNK).min(end);
-                let found = self.look_at::<T>(range.beam, next..to, bailout2, &mut stats);
-                for (sample, c, fate) in found {
-                    match fate {
-                        Some(n) => self.add_pieces(
-                            range.beam, sample, c, n, &[c], 1, &mut pieces, &mut stats,
-                        ),
-                        None => long.push_back((sample, c)),
-                    }
-                }
-                next = to;
-                progress(next - range.start);
+            let mut changed = Vec::new();
+            let mut busy = tracked.iter().flatten().count();
+            let mut now = shared.lock();
+            if now.failed {
+                return Err("a CPU thread stopped unexpectedly".into());
+            }
+            if now.done() > told {
+                told = now.done();
+                progress(told);
             }
 
-            // Pass 1
-            let mut changed = Vec::new();
-            for (i, slot) in tracked.iter_mut().enumerate() {
-                if slot.is_none() {
-                    let Some((sample, c)) = long.pop_front() else { break };
-                    *slot = Some(Tracked { sample, checkpoints: vec![c], spacing: 1, seen: 1 });
-                    orbit_slots[i] = ClassifySlot {
-                        c,
-                        z: c,
-                        saved: c,
-                        checkpoint: c,
-                        n: [1, 0],
-                        status: RUNNING,
-                        checkpoints: 0,
-                    };
-                    changed.push(i);
+            let room = QUEUE - tail.wrapping_sub(next);
+            let more: Vec<PhotonSlot<T>> = {
+                let n = now.fine.len().min(room as usize);
+                now.fine.drain(..n).collect()
+            };
+
+            if self.gpu_orbits {
+                // Once there are no more samples, leave enough for the workers, and
+                // give orbits back when they run dry. A few orbits on the GPU take
+                // as long as thousands.
+                let last = now.no_more_samples();
+                let keep = if last { shared.workers * 32 } else { 0 };
+                if last && busy > 0 && now.long.len() < shared.workers {
+                    let give = if busy < count / 8 { busy } else { keep.min(busy / 2) };
+                    let mut left = give;
+                    for i in 0..count {
+                        if left == 0 {
+                            break;
+                        }
+                        let Some(mut t) = tracked[i].take() else { continue };
+                        left -= 1;
+                        let slot = &mut orbit_slots[i];
+                        t.orbit =
+                            Orbit { c: slot.c, z: slot.z, saved: slot.saved, n: number(slot.n) };
+                        slot.status = EMPTY;
+                        changed.push(i);
+                        now.long.push_back(t);
+                    }
+                    busy -= give;
+                } else if !last || now.long.len() >= keep + count / 8 {
+                    for i in 0..count {
+                        if tracked[i].is_some() {
+                            continue;
+                        }
+                        if now.long.len() <= keep {
+                            break;
+                        }
+                        let t = now.long.pop_front().unwrap();
+                        let o = &t.orbit;
+                        orbit_slots[i] = ClassifySlot {
+                            c: o.c,
+                            z: o.z,
+                            saved: o.saved,
+                            checkpoint: o.z,
+                            n: words(o.n),
+                            status: RUNNING,
+                            checkpoints: 0,
+                        };
+                        tracked[i] = Some(t);
+                        changed.push(i);
+                        busy += 1;
+                    }
                 }
             }
-            let busy = tracked.iter().flatten().count();
-            let classifying = busy > 0;
-            if classifying {
-                let begun = Instant::now();
-                let mut params = Vec::new();
-                params.extend_from_slice(bytemuck::bytes_of(&T::from_f64(bailout2)));
-                params.extend_from_slice(bytemuck::cast_slice(&[
-                    self.classify.amount,
-                    f.max_iterations as u32,
-                    (f.max_iterations >> 32) as u32,
-                    (CHECKPOINT_EVERY - 1) as u32,
-                ]));
-                self.classify.round(
-                    &self.device, &self.queue, &params, &changed, &mut orbit_slots,
-                )?;
-                self.orbit_timing.add(begun, busy);
-                for i in 0..count {
-                    let Some(t) = &mut tracked[i] else { continue };
-                    let slot = &mut orbit_slots[i];
-                    if slot.checkpoints as u64 >= t.seen {
-                        t.keep(slot.checkpoint);
-                    }
-                    if slot.status == RUNNING {
-                        continue;
-                    }
-                    let t = tracked[i].take().unwrap();
-                    match slot.status {
-                        ESCAPED => self.add_pieces(
-                            range.beam, t.sample, slot.c, number(slot.n), &t.checkpoints,
-                            t.spacing, &mut pieces, &mut stats,
-                        ),
-                        REPEATS => stats.repeats += 1,
-                        _ => stats.capped += 1,
-                    }
-                    slot.status = EMPTY;
+            let waiting = tail.wrapping_sub(next) as usize + more.len();
+            let photons = waiting > 0 || running > 0;
+            if !photons && busy == 0 && changed.is_empty() {
+                if now.finished() {
+                    let mut stats = std::mem::take(&mut now.stats);
+                    stats.landed = landed;
+                    return Ok(stats);
                 }
+                shared.wait(now);
+                continue;
+            }
+            drop(now);
+            shared.changed();
+
+            // The ring may wrap in the middle of the new pieces
+            let at = (tail & (QUEUE - 1)) as usize;
+            let (a, b) = more.split_at(more.len().min(QUEUE as usize - at));
+            for (at, part) in [(at, a), (0, b)] {
+                if !part.is_empty() {
+                    let size = size_of::<PhotonSlot<T>>();
+                    self.queue.write_buffer(
+                        &self.pieces,
+                        (at * size) as u64,
+                        bytemuck::cast_slice(part),
+                    );
+                }
+            }
+            tail = tail.wrapping_add(more.len() as u32);
+            for run in changed.chunk_by(|a, b| a + 1 == *b) {
+                let (a, b) = (run[0], run[run.len() - 1] + 1);
+                self.queue.write_buffer(
+                    &self.classify.slots,
+                    (a * size_of::<ClassifySlot<T>>()) as u64,
+                    bytemuck::cast_slice(&orbit_slots[a..b]),
+                );
             }
 
             // Pass 2
-            let mut changed = Vec::new();
-            for (i, slot) in drawing.iter_mut().enumerate() {
-                if slot.is_none() {
-                    let Some(p) = pieces.pop_front() else { break };
-                    *slot = Some(p.escapes);
-                    let gain = p.energy.rgb.map(split_gain);
-                    photon_slots[i] = PhotonSlot {
-                        c: p.c,
-                        z: p.z,
-                        n: words(p.from),
-                        end: words(p.to),
-                        key: p.key,
-                        view: 0,
-                        secondary: 0,
-                        whole: gain.map(|g| g.0),
-                        chance: gain.map(|g| g.1),
-                        wavelength: p.energy.wavelength as f32,
-                        status: RUNNING,
-                        landed: 0,
-                        pad: 0,
-                    };
-                    changed.push(i);
-                }
-            }
-            let busy = drawing.iter().flatten().count();
-            let drawing_any = busy > 0;
-            if drawing_any {
+            if photons && (waiting >= count || busy == 0) {
                 let begun = Instant::now();
-                let gain = split_gain(self.project.photons.secondary_gain);
+                let gain = split_gain(host.project.photons.secondary_gain);
                 let params = [
                     self.photons.amount,
-                    self.project.views.len() as u32,
+                    host.project.views.len() as u32,
                     gain.0,
                     gain.1,
+                    tail,
+                    ((f.bailout * f.bailout) as f32).to_bits(),
                 ];
-                self.photons.round(
-                    &self.device, &self.queue, bytemuck::cast_slice(&params), &changed,
-                    &mut photon_slots,
-                )?;
-                self.photon_timing.add(begun, busy);
-                for i in 0..count {
-                    let Some(escapes) = drawing[i] else { continue };
-                    let slot = &mut photon_slots[i];
-                    stats.landed += slot.landed as u64;
-                    if slot.status == RUNNING {
-                        continue;
-                    }
-                    let z = slot.z.map(T::to_f64);
-                    let outside = !(z.iter().map(|x| x * x).sum::<f64>() <= bailout2);
-                    // 32-bit sums are rounded, so allow for that right at the edge
-                    let edge = (z.iter().map(|x| x * x).sum::<f64>() / bailout2 - 1.0).abs();
-                    if outside != escapes && edge > 1e-5 {
-                        return Err("a replayed orbit did not retrace its first run; \
-                                    this GPU's arithmetic is not repeatable"
-                            .into());
-                    }
-                    drawing[i] = None;
-                    slot.status = EMPTY;
+                self.queue.write_buffer(&self.photons.params, 0, bytemuck::cast_slice(&params));
+                let mut state = [QueueData { next, ..Zeroable::zeroed() }];
+                self.queue.write_buffer(
+                    self.photons.result.as_ref().unwrap(),
+                    0,
+                    bytemuck::cast_slice(&state),
+                );
+                let took =
+                    self.photons.round(&self.device, &self.queue, self.slots, &mut state)?;
+                let [state] = state;
+                if state.strayed > 0 {
+                    return Err("a replayed orbit did not retrace its first run; \
+                                this GPU's arithmetic is not repeatable"
+                        .into());
                 }
+                // Slots that found the queue empty counted on past its end
+                next = if tail.wrapping_sub(state.next) as i32 <= 0 { tail } else { state.next };
+                running = state.running;
+                landed += number(state.landed);
+                let used = (state.used as f64 / 1000.0 / count as f64).min(1.0);
+                self.photons.tune(took, used);
+                self.photon_timing.add(begun, used);
+                continue;
             }
-            if !classifying && !drawing_any && next == end && long.is_empty() && pieces.is_empty()
-            {
-                return Ok(stats);
-            }
-        }
-    }
 
-    /// Draws c values and decides the short orbits. Returns escaping orbits that
-    /// need drawing (with their escape time) and orbits that need the GPU.
-    fn look_at<T: GpuReal>(
-        &self,
-        beam: u32,
-        samples: std::ops::Range<u64>,
-        bailout2: f64,
-        stats: &mut Stats,
-    ) -> Vec<(u64, [T; 4], Option<u64>)> {
-        let cap = self.project.fractal.max_iterations;
-        let sampler = &self.beams[beam as usize];
-        let fates: Vec<(u64, [T; 4], Fate)> = samples
-            .into_par_iter()
-            .map_init(Vec::new, |checkpoints, sample| {
-                let c = sampler.sample(sample).map(T::from_f64);
-                (sample, c, classify(c, bailout2, cap.min(SHORT), checkpoints))
-            })
-            .collect();
-        stats.samples += fates.len() as u64;
-        let mut out = Vec::new();
-        for (sample, c, fate) in fates {
-            match fate {
-                Fate::Escaped(n) => out.push((sample, c, Some(n))),
-                Fate::Repeats => stats.repeats += 1,
-                Fate::Capped if cap <= SHORT => stats.capped += 1,
-                Fate::Capped => out.push((sample, c, None)),
+            // Pass 1
+            if busy == 0 {
+                continue;
             }
-        }
-        out
-    }
-
-    /// Counts an escaping orbit and queues it for drawing.
-    #[allow(clippy::too_many_arguments)]
-    fn add_pieces<T: GpuReal>(
-        &self,
-        beam: u32,
-        sample: u64,
-        c: [T; 4],
-        escape: u64,
-        checkpoints: &[[T; 4]],
-        spacing: u64,
-        pieces: &mut VecDeque<Piece<T>>,
-        stats: &mut Stats,
-    ) {
-        stats.escaped += 1;
-        stats.by_decade[escape.ilog10() as usize] += 1;
-        let points = escape.saturating_sub(2);
-        stats.points += points;
-        let mut energy = self.emulsion.energy(escape);
-        energy.rgb = energy.rgb.map(|v| v * self.project.photons.tertiary_gain);
-        if points == 0 || energy.rgb == [0.0; 3] || self.project.photons.secondary_gain == 0.0 {
-            return;
-        }
-        let key = PhotonRng::new(&self.photon_key, beam, sample).key;
-        let every = spacing * CHECKPOINT_EVERY;
-        for (m, z) in checkpoints.iter().enumerate() {
-            let from = 1 + m as u64 * every;
-            if from >= escape {
-                break;
+            let begun = Instant::now();
+            let mut params = Vec::new();
+            params.extend_from_slice(bytemuck::bytes_of(&T::from_f64(f.bailout * f.bailout)));
+            params.extend_from_slice(bytemuck::cast_slice(&[
+                self.classify.amount,
+                f.max_iterations as u32,
+                (f.max_iterations >> 32) as u32,
+                (CHECKPOINT_EVERY - 1) as u32,
+            ]));
+            self.queue.write_buffer(&self.classify.params, 0, &params);
+            let before: Vec<u64> = orbit_slots.iter().map(|s| number(s.n)).collect();
+            let took =
+                self.classify.round(&self.device, &self.queue, self.slots, &mut orbit_slots)?;
+            let mut steps = 0;
+            let mut decided = Vec::new();
+            for i in 0..count {
+                let Some(t) = &mut tracked[i] else { continue };
+                let slot = &mut orbit_slots[i];
+                steps += number(slot.n) - before[i];
+                // A round is no longer than the gap between two checkpoints
+                if (number(slot.n) - 1) / CHECKPOINT_EVERY > (before[i] - 1) / CHECKPOINT_EVERY {
+                    t.keep(slot.checkpoint);
+                }
+                let fate = match slot.status {
+                    RUNNING => continue,
+                    ESCAPED => Fate::Escaped(number(slot.n)),
+                    REPEATS => Fate::Repeats,
+                    _ => Fate::Capped,
+                };
+                slot.status = EMPTY;
+                decided.push((tracked[i].take().unwrap(), fate));
             }
-            let last = m + 1 == checkpoints.len();
-            let to = if last { escape } else { (from + every).min(escape) };
-            pieces.push_back(Piece { c, z: *z, from, to, escapes: to == escape, key, energy });
+            shared.decided(host, decided);
+            let used = steps as f64 / (self.classify.amount as f64 * count as f64);
+            self.classify.tune(took, used);
+            self.orbit_timing.add(begun, used);
         }
     }
 
@@ -639,9 +635,10 @@ impl GpuRenderer {
         // Little-endian, so low word then high word is a u64
         let mut cells = vec![0u64; size as usize / 8];
         read_back(&self.device, &copy, &mut cells)?;
-        let id = self.project.id();
+        let id = self.host.project.id();
         let mut start = 0;
         Ok(self
+            .host
             .project
             .views
             .iter()
@@ -664,24 +661,6 @@ impl GpuRenderer {
     }
 }
 
-impl<T: Copy> Tracked<T> {
-    /// Adds the next checkpoint, and thins them out when there are too many.
-    fn keep(&mut self, z: [T; 4]) {
-        if self.seen % self.spacing == 0 {
-            self.checkpoints.push(z);
-            if self.checkpoints.len() > MAX_CHECKPOINTS {
-                let mut at = 0;
-                self.checkpoints.retain(|_| {
-                    at += 1;
-                    at % 2 == 1
-                });
-                self.spacing *= 2;
-            }
-        }
-        self.seen += 1;
-    }
-}
-
 impl Pass {
     fn new(
         device: &wgpu::Device,
@@ -690,6 +669,7 @@ impl Pass {
         slot_size: u64,
         slots: u32,
         extra: &[&wgpu::Buffer],
+        result: Option<wgpu::Buffer>,
     ) -> Result<Self, String> {
         use wgpu::BufferUsages as U;
         let buffer = |size, usage| {
@@ -703,17 +683,18 @@ impl Pass {
         let size = slot_size * slots as u64;
         let slot_buffer = buffer(size, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let params = buffer(32, U::STORAGE | U::COPY_DST);
-        let readback = buffer(size, U::MAP_READ | U::COPY_DST);
+        let read = result.as_ref().map_or(size, |r| r.size());
+        let readback = buffer(read, U::MAP_READ | U::COPY_DST);
         let all: Vec<&wgpu::Buffer> =
             [&slot_buffer, &params].into_iter().chain(extra.iter().copied()).collect();
-        // Slots and the canvas are written to
+        // Slots, the canvas and the state of the queue are written to
         let layout: Vec<_> = (0..all.len() as u32)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage {
-                        read_only: binding != 0 && binding != 3,
+                        read_only: ![0, 3, 7].contains(&binding),
                     },
                     has_dynamic_offset: false,
                     min_binding_size: None,
@@ -769,50 +750,46 @@ impl Pass {
             group,
             slots: slot_buffer,
             params,
+            result,
             readback,
             amount: 0,
             limit: 0,
         })
     }
 
-    /// Uploads the changed slots, runs one round, and reads every slot back.
+    /// Runs one round and reads `out` back from the pass's result buffer. Returns
+    /// how long it took.
     fn round<S: Pod>(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        params: &[u8],
-        changed: &[usize],
-        slots: &mut [S],
-    ) -> Result<(), String> {
-        let size = size_of::<S>();
-        queue.write_buffer(&self.params, 0, params);
-        for run in changed.chunk_by(|a, b| a + 1 == *b) {
-            let (a, b) = (run[0], run[run.len() - 1] + 1);
-            queue.write_buffer(
-                &self.slots,
-                (a * size) as u64,
-                bytemuck::cast_slice(&slots[a..b]),
-            );
-        }
+        slots: u32,
+        out: &mut [S],
+    ) -> Result<Duration, String> {
+        let result = self.result.as_ref().unwrap_or(&self.slots);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.group, &[]);
-            pass.dispatch_workgroups(slots.len() as u32 / 64, 1, 1);
+            pass.dispatch_workgroups(slots / 64, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.slots, 0, &self.readback, 0, self.slots.size());
+        encoder.copy_buffer_to_buffer(result, 0, &self.readback, 0, result.size());
         let begun = Instant::now();
         queue.submit([encoder.finish()]);
-        read_back(device, &self.readback, slots)?;
-        // Aim for rounds long enough to be efficient and short enough to be safe
-        let took = begun.elapsed();
-        if took < ROUND / 2 {
-            self.amount = (self.amount * 2).min(self.limit);
-        } else if took > ROUND * 2 {
+        read_back(device, &self.readback, out)?;
+        Ok(begun.elapsed())
+    }
+
+    /// Aims for rounds long enough to be efficient and short enough to be safe.
+    /// `used` is the share of the slots' time that was used. A round that ran out
+    /// of work says nothing about how long a full one takes.
+    fn tune(&mut self, took: Duration, used: f64) {
+        if took > ROUND * 2 {
             self.amount = (self.amount / 2).max(64);
+        } else if took < ROUND / 2 && used > 0.5 {
+            self.amount = (self.amount * 2).min(self.limit);
         }
-        Ok(())
     }
 }
 

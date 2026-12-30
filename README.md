@@ -52,12 +52,15 @@ fixed-point kernels, all camera projections, both bokeh stages, photon gains, th
 emulsion ramp, mergeable canvases, and a GPU version of everything except the
 fixed-point kernels. Not there yet: the explorer and the coordinator.
 
-The GPU version has only run on a software Vulkan device (Mesa llvmpipe) so far.
-To try it on real hardware, one run is heavy on orbits and the other on photons:
+On the GPU version, the CPU's threads draw c and decide most orbits, while the GPU
+makes the photons and helps with long orbits. It gains most when each point makes
+many photons. To compare it with the CPU, the first run is heavy on orbits, the
+second is mixed and the third is heavy on photons:
 
 ```
 cargo run --release -- bench projects/width-f64-long.toml --count 2000000
 cargo run --release -- bench projects/bokeh.toml --count 10000000
+cargo run --release -- bench projects/bokeh-dense.toml --count 200000
 RAINBROT_REQUIRE_GPU=1 cargo test --release -p rainbrot-gpu
 ```
 

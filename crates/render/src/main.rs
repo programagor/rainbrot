@@ -154,8 +154,8 @@ struct GpuChoice {
     /// Use the first GPU with this in its name. The default prefers a real GPU
     #[arg(long)]
     gpu_name: Option<String>,
-    /// Orbits the GPU follows at once
-    #[arg(long, default_value_t = 65536)]
+    /// Pieces of work the GPU does at once
+    #[arg(long, default_value_t = 16384)]
     gpu_slots: u32,
 }
 
@@ -343,31 +343,35 @@ fn compare(paths: &[PathBuf]) -> Result<()> {
 fn bench(path: &Path, count: u64, gpu: &GpuChoice) -> Result<()> {
     let project = read_project(path)?;
     let range = Range { beam: 0, start: 0, count };
-    let mut g = gpu.open(project.clone())?;
-    let begun = Instant::now();
-    let on_gpu = g.expose(range, |_| ()).map_err(|e| anyhow!(e))?;
-    let gpu_time = begun.elapsed().as_secs_f64();
-    let mut c = Renderer::new(project).map_err(|e| anyhow!(e))?;
+    let mut c = Renderer::new(project.clone()).map_err(|e| anyhow!(e))?;
     let begun = Instant::now();
     let on_cpu = c.expose(range).map_err(|e| anyhow!(e))?;
     let cpu_time = begun.elapsed().as_secs_f64();
-    println!("GPU {gpu_time:.2} s, CPU {cpu_time:.2} s, ratio {:.2}", cpu_time / gpu_time);
-    let mut other = gpu_time;
-    for (name, t) in [("orbits", g.orbit_timing), ("photons", g.photon_timing)] {
-        let secs = t.time.as_secs_f64();
-        other -= secs;
-        let full = t.busy as f64 / (t.rounds.max(1) * g.slots() as u64) as f64 * 100.0;
-        println!("GPU {name}: {secs:.2} s in {} rounds, slots {full:.0}% full", t.rounds);
-    }
-    println!("CPU work during the GPU run: {other:.2} s");
-    let same = Stats { landed: 0, ..on_gpu.clone() } == Stats { landed: 0, ..on_cpu.clone() };
-    println!("escape times {}", if same { "match exactly" } else { "DIFFER" });
-    println!("photons landed: GPU {}, CPU {}", on_gpu.landed, on_cpu.landed);
-    for (a, b) in g.exposures().map_err(|e| anyhow!(e))?.iter().zip(c.exposures()) {
-        let off: u64 = a.counts.iter().zip(&b.counts).map(|(x, y)| x.abs_diff(*y)).sum();
-        let all = b.counts.iter().sum::<u64>().max(1);
-        let share = off as f64 / 2.0 / all as f64 * 100.0;
-        println!("view {}: {share:.4}% of photons in another cell", a.header.view);
+    println!("CPU alone: {cpu_time:.2} s, {} photons landed", on_cpu.landed);
+    for gpu_orbits in [false, true] {
+        let mut g = gpu.open(project.clone())?;
+        g.gpu_orbits = gpu_orbits;
+        let begun = Instant::now();
+        let on_gpu = g.expose(range, |_| ()).map_err(|e| anyhow!(e))?;
+        let time = begun.elapsed().as_secs_f64();
+        let who = if gpu_orbits { "CPU and GPU" } else { "CPU" };
+        println!("GPU photons, orbits on {who}: {time:.2} s, {:.2}x", cpu_time / time);
+        for (name, t) in [("orbits", g.orbit_timing), ("photons", g.photon_timing)] {
+            if t.rounds > 0 {
+                let used = t.used / t.rounds as f64 * 100.0;
+                let secs = t.time.as_secs_f64();
+                println!("  {name}: {secs:.2} s in {} rounds, {used:.0}% used", t.rounds);
+            }
+        }
+        let same = Stats { landed: 0, ..on_gpu.clone() } == Stats { landed: 0, ..on_cpu.clone() };
+        let same = if same { "match exactly" } else { "DIFFER" };
+        println!("  escape times {same}, {} photons landed", on_gpu.landed);
+        for (a, b) in g.exposures().map_err(|e| anyhow!(e))?.iter().zip(c.exposures()) {
+            let off: u64 = a.counts.iter().zip(&b.counts).map(|(x, y)| x.abs_diff(*y)).sum();
+            let all = b.counts.iter().sum::<u64>().max(1);
+            let share = off as f64 / 2.0 / all as f64 * 100.0;
+            println!("  view {}: {share:.4}% of photons in another cell", a.header.view);
+        }
     }
     Ok(())
 }

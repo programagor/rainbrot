@@ -9,5 +9,4 @@ rainbrot-core = { path = "../core" }
 bytemuck = { version = "1", features = ["derive"] }
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 pollster = "1"
-rayon = "1"
 wgpu = "31"
