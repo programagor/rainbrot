@@ -21,6 +21,7 @@ The `.rain` format differs from the 2D version's.
 | `render project.toml` | Renders every beam to its full sample count |
 | `render project.toml --beam 0 --start 1000000 --count 500000` | Renders one batch |
 | `render project.toml --gpu` | Renders on the GPU, through Vulkan |
+| `animate project.toml` | Renders keyframes to numbered pictures and a video |
 | `bench project.toml` | Times the GPU against the CPU and compares the results |
 | `merge a.rain b.rain -o sum.rain` | Adds batches, and refuses any sample counted twice |
 | `develop sum.rain -o sum.png --exposure 2` | Makes a PNG with another brightness |
@@ -50,7 +51,8 @@ The `.rain` format differs from the 2D version's.
 Working so far: c beams, 32 and 64-bit floating-point kernels, 128, 256 and 512-bit
 fixed-point kernels, all camera projections, both bokeh stages, photon gains, the
 emulsion ramp, mergeable canvases, and a GPU version of everything except the
-fixed-point kernels. Not there yet: the explorer and the coordinator.
+fixed-point kernels. Keyframes work too.
+Not there yet: the explorer and the coordinator.
 
 On the GPU version, the CPU's threads draw c and decide most orbits, while the GPU
 makes the photons and helps with long orbits. It gains most when each point makes
@@ -63,6 +65,30 @@ cargo run --release -- bench projects/bokeh.toml --count 10000000
 cargo run --release -- bench projects/bokeh-dense.toml --count 200000
 RAINBROT_REQUIRE_GPU=1 cargo test --release -p rainbrot-gpu
 ```
+
+## Animation
+
+An `[animation]` table changes any number in a project over time: cameras, focus,
+beams, gains or emulsion. `projects/flat-to-4d.toml` is a complete example.
+
+```
+[animation]
+seconds = 6
+fps = 24
+
+[[animation.track]]
+path = "view.main.camera4.lens.distance"
+keys = [[0, 3.0], [2.5, 3.4], [6, 2.8]]   # seconds, value
+```
+
+- Views go by name in a path, and beams, turns and emulsion stops by number, from 0:
+  `beam.0.sigma`, `view.main.camera4.turns.0.degrees`.
+- `curve` is `smooth` (the default), `linear` or `hold`. `log = true` suits zooms.
+- `animate --every 12 --quality 0.1` gives a quick preview. Frames in a row that
+  differ only in their views share their orbits.
+- Frames that are already done are kept, so a stopped render carries on. `--first`
+  and `--last` render a part. Raw canvases take 24 bytes per pixel and frame.
+- `render --frame 40` renders one frame, with the same canvas as in the animation.
 
 ## The 2D version
 

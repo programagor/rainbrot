@@ -1,11 +1,14 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
+use rainbrot_core::animation::Movie;
 use rainbrot_core::beam::Beam;
 use rainbrot_core::canvas::{Exposure, Range};
 use rainbrot_core::kernel;
 use rainbrot_core::project::Project;
 use rainbrot_core::render::{Renderer, Stats};
 use rainbrot_gpu::GpuRenderer;
+mod animate;
+
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +46,39 @@ enum Command {
         gpu_on: bool,
         #[command(flatten)]
         look: Look,
+        /// Frame of an animated project, counted from 0
+        #[arg(long, default_value_t = 0)]
+        frame: u32,
+    },
+    /// Render an animated project to numbered frames, and to a video if ffmpeg is
+    /// installed. Finished frames are kept, so a stopped render can carry on
+    Animate {
+        project: PathBuf,
+        /// Folder for the results
+        #[arg(short, long, default_value = "out")]
+        output: PathBuf,
+        /// First frame
+        #[arg(long, default_value_t = 0)]
+        first: u32,
+        /// Last frame. The default is the end
+        #[arg(long)]
+        last: Option<u32>,
+        /// Render only every so many frames, for a quick look
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        every: u32,
+        /// Multiply every beam's samples by this
+        #[arg(long, default_value_t = 1.0)]
+        quality: f64,
+        #[command(flatten)]
+        gpu: GpuChoice,
+        /// Render on the GPU instead of the CPU
+        #[arg(long = "gpu")]
+        gpu_on: bool,
+        #[command(flatten)]
+        look: Look,
+        /// Brightness changes are spread over about this many seconds
+        #[arg(long, default_value_t = 1.0)]
+        settle: f64,
     },
     /// Time the CPU against the GPU on the first beam, and compare the results
     Bench {
@@ -163,8 +199,11 @@ impl GpuChoice {
     fn open(&self, project: Project) -> Result<GpuRenderer> {
         let g = GpuRenderer::new(project, self.gpu_name.as_deref(), self.gpu_slots)
             .map_err(|e| anyhow!(e))?;
-        let note = if g.is_software { " (software, not a real GPU)" } else { "" };
-        eprintln!("using {}{note}", g.name);
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            let note = if g.is_software { " (software, not a real GPU)" } else { "" };
+            eprintln!("using {}{note}", g.name);
+        });
         Ok(g)
     }
 }
@@ -179,9 +218,14 @@ struct Look {
     clip: f64,
 }
 
-fn read_project(path: &Path) -> Result<Project> {
+fn read_movie(path: &Path) -> Result<Movie> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
-    Project::from_toml(&text).map_err(|e| anyhow!("{path:?}: {e}"))
+    Movie::from_toml(&text).map_err(|e| anyhow!("{path:?}: {e}"))
+}
+
+/// A project, or the first frame of an animated one.
+fn read_project(path: &Path) -> Result<Project> {
+    read_movie(path)?.frame(0).map_err(|e| anyhow!("{path:?}: {e}"))
 }
 
 fn read_canvas(path: &Path) -> Result<Exposure> {
@@ -198,16 +242,24 @@ fn write_canvas(path: &Path, e: &Exposure) -> Result<()> {
     Ok(())
 }
 
-fn write_png(path: &Path, e: &Exposure, look: &Look) -> Result<()> {
+/// The count that reaches full brightness.
+fn white_level(e: &Exposure, look: &Look) -> f64 {
     let mut lit: Vec<u64> = e.counts.iter().copied().filter(|c| *c > 0).collect();
     // One white level for all channels, so the emulsion's colours are kept
-    let white = if lit.is_empty() {
+    if lit.is_empty() {
         1.0
     } else {
         let skip = (lit.len() as f64 * look.clip.clamp(0.0, 100.0) / 100.0) as usize;
         let at = lit.len() - 1 - skip.min(lit.len() - 1);
         *lit.select_nth_unstable(at).1 as f64
-    };
+    }
+}
+
+fn write_png(path: &Path, e: &Exposure, look: &Look) -> Result<()> {
+    write_png_with(path, e, white_level(e, look), look)
+}
+
+fn write_png_with(path: &Path, e: &Exposure, white: f64, look: &Look) -> Result<()> {
     let pixels: Vec<u8> = e
         .counts
         .iter()
@@ -225,6 +277,7 @@ fn write_png(path: &Path, e: &Exposure, look: &Look) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     path: &Path,
     output: &Path,
@@ -233,8 +286,9 @@ fn render(
     count: Option<u64>,
     gpu: Option<&GpuChoice>,
     look: &Look,
+    frame: u32,
 ) -> Result<()> {
-    let project = read_project(path)?;
+    let project = read_movie(path)?.frame(frame).map_err(|e| anyhow!("{path:?}: {e}"))?;
     let ranges: Vec<Range> = match beam {
         None => (0..)
             .zip(&project.beams)
@@ -378,9 +432,22 @@ fn bench(path: &Path, count: u64, gpu: &GpuChoice) -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Render { project, output, beam, start, count, gpu, gpu_on, look } => {
-            render(&project, &output, beam, start, count, gpu_on.then_some(&gpu), &look)
+        Command::Render { project, output, beam, start, count, gpu, gpu_on, look, frame } => {
+            render(&project, &output, beam, start, count, gpu_on.then_some(&gpu), &look, frame)
         }
+        Command::Animate {
+            project, output, first, last, every, quality, gpu, gpu_on, look, settle,
+        } => animate::animate(animate::Job {
+            movie: read_movie(&project)?,
+            output: &output,
+            first,
+            last,
+            every,
+            quality,
+            gpu: gpu_on.then_some(&gpu),
+            look: &look,
+            settle,
+        }),
         Command::Bench { project, count, gpu } => bench(&project, count, &gpu),
         Command::Merge { inputs, output } => {
             let mut sum = read_canvas(&inputs[0])?;

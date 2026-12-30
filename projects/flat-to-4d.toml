@@ -1,0 +1,60 @@
+# Starts as the plain 2D burning ship, seen flat: the beam has no j or k. Then the
+# beam widens into j and k while the 4D camera turns to show them.
+[fractal]
+max_iterations = 5000
+bailout = 4.0
+precision = "f64"
+
+[[beam]]
+seed = "flat to 4d"
+samples = 4000000
+shape = "gaussian"
+mu = [-0.6, -0.5, 0.0, 0.0]
+sigma = [0.8, 0.6, 0.0, 0.0]
+
+[photons]
+seed = "flat photons"
+secondary_gain = 1.0
+tertiary_gain = 1.0
+
+[[emulsion]]
+escape_time = 5
+rgb = [0.0, 0.0, 0.0]
+[[emulsion]]
+escape_time = 40
+rgb = [0.1, 0.3, 1.6]
+[[emulsion]]
+escape_time = 400
+rgb = [0.3, 1.0, 0.5]
+[[emulsion]]
+escape_time = 4000
+rgb = [1.2, 0.4, 0.1]
+
+[[view]]
+name = "main"
+width = 640
+height = 640
+span = 4.0
+# The image shows r across and i upwards. "ij" brings j in, "rk" brings k in.
+camera4 = { position = [-0.3], turns = [{ plane = "ij", degrees = 0 }, { plane = "rk", degrees = 0 }] }
+camera3 = { turns = [{ plane = "yz", degrees = 0 }] }
+
+[animation]
+seconds = 6
+fps = 24
+
+[[animation.track]]
+path = "beam.0.sigma"
+keys = [[1, [0.8, 0.6, 0.0, 0.0]], [5, [0.8, 0.6, 0.6, 0.6]]]
+
+[[animation.track]]
+path = "view.main.camera4.turns.0.degrees"
+keys = [[2, 0], [6, 40]]
+
+[[animation.track]]
+path = "view.main.camera4.turns.1.degrees"
+keys = [[2, 0], [6, 30]]
+
+[[animation.track]]
+path = "view.main.camera3.turns.0.degrees"
+keys = [[2, 0], [6, 25]]
