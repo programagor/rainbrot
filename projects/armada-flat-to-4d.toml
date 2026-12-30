@@ -72,7 +72,7 @@ span = 4
 
 [view.camera4]
 position = [-0.3, 0.0, 0.0, 0.0]
-turns = [{ plane = "rk", degrees = 180 }, { plane = "jk", degrees = 40 }, { plane = "ij", degrees = 0 }, { plane = "rj", degrees = 0 }]
+turns = [{ plane = "rk", degrees = 180 }, { plane = "ik", degrees = 0 }, { plane = "jk", degrees = 0 }, { plane = "ij", degrees = 0 }, { plane = "rj", degrees = 0 }]
 lens = { focus = "flat", distance = 0.0, aperture = 0.0, ripple = 0.0 }
 
 [view.camera3]
@@ -121,26 +121,39 @@ keys = [
   [6.5, 0.8],
 ]
 
-# Turning i towards j spreads the three ships. The turn of j towards k above has no
-# effect while everything is still flat
+# These three turns end with i, j and k spread evenly around the r axis, 120 degrees apart
+[[animation.track]]
+path = "view.main.camera4.turns.1.degrees"
+keys = [
+  [8.5, 0.0],
+  [14, 45.0],
+]
+
 [[animation.track]]
 path = "view.main.camera4.turns.2.degrees"
 keys = [
   [8.5, 0.0],
-  [14, 45.0],
-  [20, 55.0],
+  [14, 35.264],
 ]
 
 [[animation.track]]
 path = "view.main.camera4.turns.3.degrees"
 keys = [
-  [9, 0.0],
-  [14, 35.0],
-  [20, -40.0],
+  [8.5, 0.0],
+  [14, 30.0],
 ]
 
-# 4D focus: first on the ship that stayed in the complex plane, then on the other two,
-# then everything is sharp again
+# Then the camera swings around the ships
+[[animation.track]]
+path = "view.main.camera4.turns.4.degrees"
+keys = [
+  [9, 0.0],
+  [14, 45.0],
+  [20, -50.0],
+]
+
+# 4D focus: first on the waterline, then on the masts, which are further away along the
+# fourth axis, then everything is sharp again
 [[animation.track]]
 path = "view.main.camera4.lens.aperture"
 keys = [
@@ -154,7 +167,7 @@ keys = [
 path = "view.main.camera4.lens.distance"
 keys = [
   [15, 0.0],
-  [17, 0.07],
+  [17, 0.09],
 ]
 
 [[animation.track]]
