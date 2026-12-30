@@ -18,7 +18,9 @@
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "--workspace" ];
-          nativeBuildInputs = [ pkgs.makeWrapper ];
+          nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config ];
+          buildInputs = [ pkgs.zstd ];
+          nativeCheckInputs = [ pkgs.ffmpeg ];
           postInstall = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
             for program in $out/bin/*; do
               wrapProgram $program --prefix LD_LIBRARY_PATH : ${libraries pkgs}
